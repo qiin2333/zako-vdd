@@ -2,7 +2,9 @@
 
 #include "DefaultEdid.h"
 #include "EdidLuminance.h"
+#include "EdidNativeResolution.h"
 #include "..\Device\IndirectDeviceContext.h"
+#include "..\Device\MonitorState.h"
 #include "..\Logging\Logger.h"
 #include "..\Util\StringConversion.h"
 
@@ -21,6 +23,7 @@ extern std::atomic<bool> edidCeaOverride;
 extern wstring confpath;
 
 static std::atomic<int> gEdidProfile{static_cast<int>(VddEdid::Profile::Legacy)};
+static std::atomic<bool> gKnownEdidIsBuiltIn{true};
 
 static VddEdid::Profile DetectAutoEdidProfile()
 {
@@ -249,8 +252,10 @@ void UpdateEdidFreeSyncRange(vector<BYTE> &edid, BYTE minHz, BYTE maxHz)
 	VDD_LOG_WARNING("AMD FreeSync VSDB not found in EDID");
 }
 
-static vector<BYTE> LoadEdid(const string &filePath)
+/** @brief Load a valid custom EDID or the profile fallback and report its actual source. */
+static vector<BYTE> LoadEdid(const string &filePath, bool &builtIn)
 {
+	builtIn = true;
 	vector<BYTE> hardcodedEdid = GetHardcodedEdid();
 
 	if (customEdid)
@@ -328,6 +333,7 @@ static vector<BYTE> LoadEdid(const string &filePath)
 		}
 
 		VDD_LOG_INFO("Using custom edid");
+		builtIn = false;
 		return buffer;
 	}
 
@@ -335,9 +341,11 @@ static vector<BYTE> LoadEdid(const string &filePath)
 	return hardcodedEdid;
 }
 
+/** @brief Load custom/profile EDID and publish its built-in provenance with the template. */
 int LoadKnownMonitorEdid()
 {
-	vector<BYTE> edid = LoadEdid(WStringToString(confpath) + "\\user_edid.bin");
+	bool builtIn = true;
+	vector<BYTE> edid = LoadEdid(WStringToString(confpath) + "\\user_edid.bin", builtIn);
 
 	if (edid.empty())
 	{
@@ -358,9 +366,36 @@ int LoadKnownMonitorEdid()
 	BYTE checksum = CalculateEdidChecksum(edid);
 	edid[127] = checksum;
 
-	IndirectDeviceContext::s_KnownMonitorEdid = edid;
+	{
+		lock_guard<mutex> edidLock(s_EdidMapMutex);
+		IndirectDeviceContext::s_KnownMonitorEdid = edid;
+		gKnownEdidIsBuiltIn.store(builtIn);
+	}
 
 	VDD_LOG_DEBUG_STREAM("EDID data loaded successfully (" << edid.size() << " bytes)");
 
 	return 0;
+}
+
+/** @brief Read template provenance while the caller holds the EDID map lock. */
+bool KnownMonitorEdidIsBuiltIn()
+{
+	return gKnownEdidIsBuiltIn.load();
+}
+
+/** @brief Apply a per-monitor create request to built-in EDID bytes and log fallback reasons. */
+void ApplyRequestedEdidResolution(vector<BYTE> &edid, const vector<tuple<int, int, int, int>> &modes, bool isBuiltIn, const std::wstring &requested)
+{
+	if (!isBuiltIn) return;
+	// Apply the per-monitor request even when this client already has a cached EDID.
+	const auto result = VddEdid::ApplyNativeResolution(edid, true, requested, modes);
+	using Result = VddEdid::NativeResolutionResult;
+	if (result == Result::InvalidResolution)
+		VDD_LOG_WARNING("Invalid CREATEMONITOR EDID native resolution: expected default or WIDTHxHEIGHT with dimensions 1..4095; using original 1080p EDID");
+	else if (result == Result::UnsupportedMode)
+		VDD_LOG_WARNING("CREATEMONITOR EDID native resolution is not in the driver mode list; using original 1080p EDID");
+	else if (result == Result::UnencodableTiming)
+		VDD_LOG_WARNING("CREATEMONITOR EDID native resolution has no refresh rate encodable in an EDID detailed timing; using original 1080p EDID");
+	VDD_LOG_INFO_STREAM("Built-in EDID native resolution: " <<
+		(result == Result::Applied ? WStringToString(requested) : "default (1920x1080)"));
 }

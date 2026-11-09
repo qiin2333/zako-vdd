@@ -21,7 +21,12 @@ using namespace Microsoft::IndirectDisp;
 
 void CreateTargetMode2(IDDCX_TARGET_MODE2 &Mode, UINT Width, UINT Height, UINT VSyncNum, UINT VSyncDen);
 
-void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClientGuid, float maxNits, float minNits, float maxFALL, float widthCm, float heightCm)
+/**
+ * @brief Create a monitor with source-aware cached EDID and a per-monitor native-size request.
+ * @details Retain creation parameters for recreation, and discard only new cache
+ *          entries on partial failure. Duplicate creates leave the live monitor intact.
+ */
+void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClientGuid, float maxNits, float minNits, float maxFALL, float widthCm, float heightCm, const std::wstring &edidNativeResolution)
 {
 	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
 	auto existingMonitor = m_Monitors.find(index);
@@ -86,30 +91,49 @@ void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClien
 		freeSyncMaxHz = static_cast<BYTE>(rounded);
 	}
 
+	// A failed creation has no monitor GUID registered for DestroyMonitor to
+	// clean up. Do not let its new cache entry survive a later EDID reload.
+	struct PendingEdidCacheEntry
+	{
+		const GUID *guid = nullptr;
+		/** @brief Remove only a newly inserted client EDID when monitor creation does not commit. */
+		~PendingEdidCacheEntry()
+		{
+			if (guid != nullptr)
+			{
+				lock_guard<mutex> edidLock(s_EdidMapMutex);
+				s_ClientGuidEdidMap.erase(*guid);
+			}
+		}
+	} pendingEdidCacheEntry;
 	vector<BYTE> *pMonitorEdid = nullptr;
 	{
-		unique_lock<mutex> edidLock(s_EdidMapMutex, defer_lock);
+		lock_guard<mutex> edidLock(s_EdidMapMutex);
+		bool monitorEdidIsBuiltIn;
 		if (pClientGuid != nullptr)
 		{
-			edidLock.lock();
 			auto it = s_ClientGuidEdidMap.find(*pClientGuid);
 			if (it == s_ClientGuidEdidMap.end())
 			{
-				it = s_ClientGuidEdidMap.emplace(*pClientGuid, s_KnownMonitorEdid).first;
-				ModifyEdidSerialNumber(it->second, *pClientGuid);
+				it = s_ClientGuidEdidMap.emplace(*pClientGuid, ClientEdid{s_KnownMonitorEdid, KnownMonitorEdidIsBuiltIn()}).first;
+				pendingEdidCacheEntry.guid = pClientGuid;
+				ModifyEdidSerialNumber(it->second.data, *pClientGuid);
 				VDD_LOG_DEBUG_STREAM("Created new EDID with serial number based on client GUID for monitor " << (index + 1));
 			}
 			else
 			{
 				VDD_LOG_DEBUG_STREAM("Using existing EDID for client GUID (monitor " << (index + 1) << ")");
 			}
-			pMonitorEdid = &it->second;
+			pMonitorEdid = &it->second.data;
+			monitorEdidIsBuiltIn = it->second.isBuiltIn;
 		}
 		else
 		{
 			pMonitorEdid = &s_KnownMonitorEdid;
+			monitorEdidIsBuiltIn = KnownMonitorEdidIsBuiltIn();
 		}
 
+		ApplyRequestedEdidResolution(*pMonitorEdid, descriptionModes, monitorEdidIsBuiltIn, edidNativeResolution);
 		UpdateEdidHdrMetadata(*pMonitorEdid, maxNits, minNits, maxFALL);
 		UpdateEdidFreeSyncRange(*pMonitorEdid, freeSyncMinHz, freeSyncMaxHz);
 		if (widthCm > 0 || heightCm > 0)
@@ -188,7 +212,8 @@ void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClien
 				minNits,
 				maxFALL,
 				widthCm,
-				heightCm};
+				heightCm,
+				edidNativeResolution};
 			m_MonitorDescriptionModes[index] = descriptionModes;
 			m_PendingMonitorModeRecreation.erase(index);
 
@@ -202,6 +227,7 @@ void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClien
 			}
 
 			VDD_LOG_DEBUG("Monitor arrival successfully reported.");
+			pendingEdidCacheEntry.guid = nullptr;
 		}
 		else
 		{
@@ -396,6 +422,7 @@ IndirectDeviceContext::MonitorRecreationResult IndirectDeviceContext::RecreateAl
 	return result;
 }
 
+/** @brief Re-enumerate using retained creation parameters, preserving them across failed retries. */
 bool IndirectDeviceContext::RecreateMonitor(unsigned int index)
 {
 	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
@@ -430,7 +457,8 @@ bool IndirectDeviceContext::RecreateMonitor(unsigned int index)
 	              params.minNits,
 	              params.maxFALL,
 	              params.widthCm,
-	              params.heightCm);
+	              params.heightCm,
+	              params.edidNativeResolution);
 
 	const bool recreated = m_Monitors.count(index) > 0;
 	if (!recreated)

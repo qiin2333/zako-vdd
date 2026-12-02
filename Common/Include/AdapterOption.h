@@ -61,53 +61,37 @@ inline vector<GPUInfo> getAvailableGPUs() {
 
 class AdapterOption {
 public:
-    bool hasTargetAdapter{}; // Indicates if a target adapter is selected
-    LUID adapterLuid{};      // Adapter's unique identifier (LUID)
-    wstring target_name{};   // Target adapter name
+    bool hasTargetAdapter{}; // True only when a configured GPU name resolved to a specific adapter
+    LUID adapterLuid{};      // Resolved adapter's unique identifier (LUID)
+    wstring target_name{};   // Configured GPU name, or L"default" when the OS picks the render adapter
 
-    // Select the best GPU based on dedicated video memory
-    wstring selectBestGPU() {
-        auto gpus = getAvailableGPUs();
-        if (gpus.empty()) {
-            return L""; // Error check for headless / vm
-        }
-
-        // Sort GPUs by dedicated video memory in descending order
-        sort(gpus.begin(), gpus.end(), CompareGPUs);
-        auto bestGPU = gpus.front(); // Get the GPU with the most memory
-
-        return bestGPU.name;
-    }
-
-    // Load friendlyname from a file OR select the best GPU 
-    void load(const wchar_t* path) {
+    // Resolve the GPU name read from adapter.txt. A missing or empty file
+    // leaves the render adapter to the OS.
+    bool load(const wchar_t* path) {
         ifstream ifs{ path };
-
-        if (!ifs.is_open()) {
-            target_name = selectBestGPU();
-        }
-        else {
-            string line;
-            getline(ifs, line);
-            target_name.assign(line.begin(), line.end());
+        string line;
+        if (ifs.is_open() && getline(ifs, line) && !line.empty()) {
+            return resolve(wstring(line.begin(), line.end()));
         }
 
-        // Find and set the adapter based on the target name
-        if (!findAndSetAdapter(target_name)) {
-            // If the adapter is not found, select the best GPU and retry
-            target_name = selectBestGPU();
-            findAndSetAdapter(target_name);
-        }
+        useOsDefault();
+        return false;
     }
 
-    // Set the target adapter from a given name and validate it
-    void xmlprovide(const wstring& xtarg) {
-        target_name = xtarg;
-        if (!findAndSetAdapter(target_name)) {
-            // If the adapter is not found, select the best GPU and retry
-            target_name = selectBestGPU();
-            findAndSetAdapter(target_name);
-        }
+    // Resolve the friendlyname configured in vdd_settings.xml
+    bool xmlprovide(const wstring& xtarg) {
+        return resolve(xtarg);
+    }
+
+    // Leave the render adapter choice to the OS. This performs no DXGI
+    // enumeration and apply() skips IddCxAdapterSetRenderAdapter, matching the
+    // reference IddSampleDriver. The former "best GPU" fallback picked the
+    // adapter with the most dedicated video memory, which on hybrid laptops is
+    // the discrete GPU that is still asleep while the adapter is starting.
+    void useOsDefault() {
+        hasTargetAdapter = false;
+        adapterLuid = LUID{};
+        target_name = L"default";
     }
 
     // Apply the adapter settings to the specified adapter
@@ -120,20 +104,23 @@ public:
     }
 
 private:
-    // Find and set the adapter by its name
-    bool findAndSetAdapter(const wstring& adapterName) {
+    // Find and set the adapter by its name. DXGI enumeration calls back into
+    // dxgkrnl, so it runs only when the user explicitly named a GPU and never
+    // as a side effect of adapter start.
+    bool resolve(const wstring& adapterName) {
         auto gpus = getAvailableGPUs();
 
         // Iterate through all available GPUs
         for (const auto& gpu : gpus) {
             if (_wcsicmp(gpu.name.c_str(), adapterName.c_str()) == 0) {
                 adapterLuid = gpu.desc.AdapterLuid; // Set the adapter LUID
+                target_name = gpu.name;
                 hasTargetAdapter = true; // Indicate that a target adapter is selected
                 return true;
             }
         }
 
-        hasTargetAdapter = false; // Indicate that no target adapter is selected
+        useOsDefault();
         return false;
     }
 };

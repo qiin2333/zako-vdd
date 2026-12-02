@@ -30,7 +30,7 @@ void GetGpuInfo()
 
 	if (!adapterOption.hasTargetAdapter)
 	{
-		VDD_LOG_ERROR("No GPU found or set.");
+		VDD_LOG_INFO("Render adapter: OS default (no GPU named in vdd_settings.xml or adapter.txt)");
 		return;
 	}
 

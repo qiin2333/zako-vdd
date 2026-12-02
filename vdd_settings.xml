@@ -4,6 +4,14 @@
         <count>1</count>
     </monitors>
     <gpu>
+        <!--
+        friendlyname selects the GPU that renders the virtual display.
+          default -> the OS picks the render adapter. The driver performs no DXGI
+                     probing while the adapter starts and leaves a discrete GPU
+                     asleep. Recommended, and required on hybrid laptops.
+          <name>  -> exact DXGI adapter description, for example
+                     "NVIDIA GeForce RTX 4070 Laptop GPU", to pin the GPU.
+        -->
         <friendlyname>default</friendlyname>
     </gpu>
 	<global>

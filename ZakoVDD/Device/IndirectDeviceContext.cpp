@@ -6,6 +6,7 @@
 #include "..\Edid\Edid.h"
 #include "..\Logging\Logger.h"
 #include "..\Util\RefreshRate.h"
+#include "..\Util\StringConversion.h"
 #include "IndirectDeviceContext.h"
 #include "IndirectDeviceContextWrapper.h"
 
@@ -78,16 +79,27 @@ IndirectDeviceContext::~IndirectDeviceContext()
 void IndirectDeviceContext::InitAdapter()
 {
 	loadSettings();
+	// This runs inside the UMDF D0Entry callback while dxgkrnl is still starting
+	// this adapter. With friendlyname=default (or no adapter.txt) nothing here
+	// may touch DXGI: enumerating adapters from inside the display adapter's own
+	// PnP start can block WUDFHost until the UMDF PnP/power timeout (60 s)
+	// expires, which is the one-minute stall some Windows 11 laptops see at
+	// boot. Only an explicitly named GPU is resolved through DXGI.
+	bool gpuResolved;
 	if (gpuname.empty() || SameGpuName(gpuname, L"default"))
 	{
 		const wstring adaptername = confpath + L"\\adapter.txt";
-		Options.Adapter.load(adaptername.c_str());
+		gpuResolved = Options.Adapter.load(adaptername.c_str());
 		VDD_LOG_INFO("Attempting to Load GPU from adapter.txt");
 	}
 	else
 	{
-		Options.Adapter.xmlprovide(gpuname);
+		gpuResolved = Options.Adapter.xmlprovide(gpuname);
 		VDD_LOG_INFO("Loading GPU from vdd_settings.xml");
+		if (!gpuResolved)
+		{
+			VDD_LOG_WARNING_STREAM("Configured GPU is not available, the OS will pick the render adapter: " << WStringToString(gpuname));
+		}
 	}
 	// Avoid probing D3D11 render-adapter usability during UMDF D0 startup.
 	// Some Intel display stacks can hang WUDFHost while the virtual display
@@ -214,5 +226,7 @@ void IndirectDeviceContext::InitAdapter()
 void IndirectDeviceContext::FinishInit()
 {
 	Options.Adapter.apply(m_Adapter);
-	VDD_LOG_INFO("Applied Adapter configs.");
+	VDD_LOG_INFO(Options.Adapter.hasTargetAdapter
+	                 ? "Applied the configured render adapter."
+	                 : "Render adapter left to the OS default; IddCxAdapterSetRenderAdapter skipped.");
 }

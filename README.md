@@ -77,6 +77,8 @@
 </vdd_settings>
 ```
 
+`<friendlyname>` 决定虚拟显示器由哪块 GPU 渲染。`default` 表示由系统选择渲染适配器，驱动在适配器启动时不会探测 DXGI，也不会唤醒独显，笔记本推荐保持 `default`。填入 DXGI 中的完整 GPU 名称（例如 `NVIDIA GeForce RTX 4070 Laptop GPU`）可以固定到指定显卡。
+
 ## 📺 支持的显示器参数
 
 ### 分辨率支持

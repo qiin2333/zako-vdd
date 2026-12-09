@@ -72,6 +72,18 @@ Before creating a `v0.15.x` tag:
 6. Assert that PnP reports `DISPLAY\ZAK2333`, the desktop mode is 1920x1080, and the shared texture reaches 1920x1080.
 7. Archive the driver log, test transcript, and `setupapi.dev.log`.
 
+On an affected hybrid laptop, compare the previous driver with the candidate
+using the same power settings. Time both cold boot and resume with
+`friendlyname=default` and no GPU override in `adapter.txt`. Verify the log
+reports `Render adapter: Windows default.` and the first stream produces frames.
+Repeat with an explicit GPU name and check its logged LUID and frame delivery.
+
+The preference regression test can also run without an installed VDD. From an
+x64 VS developer prompt at the repository root, run
+`cl /nologo /std:c++17 /EHsc tools\adapter_preference_test\adapter_preference_test.cpp /link dxgi.lib`
+and then `adapter_preference_test.exe`. It counts DXGI factory creation and
+uses a test double for the IddCx render-adapter override.
+
 The durable fully automated option is a self-hosted Win10 22H2 runner or lab machine. It should consume the unsigned/test-signed build artifact, run the steps above, upload the evidence, and be configured as a required environment/check before the release job. Until such a runner exists, release approval must include a link to the archived VM evidence.
 
 ## Tag and release verification

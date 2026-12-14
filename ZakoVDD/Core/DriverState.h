@@ -17,7 +17,6 @@ extern WDFDEVICE g_GlobalDevice;
 extern DriverOptions Options;
 extern std::vector<std::tuple<int, int, int, int>> monitorModes;
 extern UINT numVirtualDisplays;
-extern std::wstring gpuname;
 extern std::wstring confpath;
 
 extern std::atomic<bool> HDRPlus;

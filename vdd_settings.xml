@@ -5,10 +5,9 @@
     </monitors>
     <gpu>
         <!--
-        friendlyname selects the GPU that renders the virtual display.
-          default -> the OS picks the render adapter. Recommended.
-          <name>  -> exact DXGI adapter description, for example
-                     "NVIDIA GeForce RTX 4070 Laptop GPU", to pin the GPU.
+        Set friendlyname to the full GPU name to specify a render adapter.
+        If it is empty or default, the first line of adapter.txt can supply the name.
+        Windows chooses the adapter when no name is supplied or the named GPU is unavailable.
         -->
         <friendlyname>default</friendlyname>
     </gpu>

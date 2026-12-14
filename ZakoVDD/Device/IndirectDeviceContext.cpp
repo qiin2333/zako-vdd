@@ -1,18 +1,17 @@
 #include "..\Driver.h"
-#include "..\Adapter\GpuAdapterSelection.h"
 #include "..\Adapter\GpuStatus.h"
 #include "..\Config\DriverSettings.h"
 #include "..\Core\DriverState.h"
 #include "..\Edid\Edid.h"
 #include "..\Logging\Logger.h"
 #include "..\Util\RefreshRate.h"
-#include "..\Util\StringConversion.h"
 #include "IndirectDeviceContext.h"
 #include "IndirectDeviceContextWrapper.h"
 
 #include <exception>
 #include <string>
 #include <tuple>
+#include <utility>
 
 using namespace std;
 using namespace Microsoft::IndirectDisp;
@@ -78,26 +77,12 @@ IndirectDeviceContext::~IndirectDeviceContext()
 
 void IndirectDeviceContext::InitAdapter()
 {
-	loadSettings();
-	// Initialization mechanism: the render adapter preference is resolved on
-	// demand. With friendlyname=default (or no adapter.txt) the OS picks the
-	// render adapter and nothing here touches DXGI; only an explicitly named
-	// GPU is resolved through DXGI.
-	bool gpuResolved;
-	if (gpuname.empty() || SameGpuName(gpuname, L"default"))
+	wstring configuredGpu;
+	loadSettings(configuredGpu);
+	auto preference = AdapterOption::fromSettings(configuredGpu, confpath + L"\\adapter.txt");
 	{
-		const wstring adaptername = confpath + L"\\adapter.txt";
-		gpuResolved = Options.Adapter.load(adaptername.c_str());
-		VDD_LOG_INFO("Attempting to Load GPU from adapter.txt");
-	}
-	else
-	{
-		gpuResolved = Options.Adapter.xmlprovide(gpuname);
-		VDD_LOG_INFO("Loading GPU from vdd_settings.xml");
-		if (!gpuResolved)
-		{
-			VDD_LOG_WARNING_STREAM("Configured GPU is not available, the OS will pick the render adapter: " << WStringToString(gpuname));
-		}
+		lock_guard<mutex> lock(g_DataMutex);
+		Options.Adapter = std::move(preference);
 	}
 	// Avoid probing D3D11 render-adapter usability during UMDF D0 startup.
 	// Some Intel display stacks can hang WUDFHost while the virtual display
@@ -223,8 +208,5 @@ void IndirectDeviceContext::InitAdapter()
 
 void IndirectDeviceContext::FinishInit()
 {
-	Options.Adapter.apply(m_Adapter);
-	VDD_LOG_INFO(Options.Adapter.hasTargetAdapter
-	                 ? "Applied the configured render adapter."
-	                 : "Render adapter left to the OS default; IddCxAdapterSetRenderAdapter skipped.");
+	GetRenderAdapterPreference().apply(m_Adapter);
 }

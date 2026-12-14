@@ -77,7 +77,7 @@
 </vdd_settings>
 ```
 
-`<friendlyname>` 决定虚拟显示器由哪块 GPU 渲染。`default` 表示由系统选择渲染适配器（推荐）；填入 DXGI 中的完整 GPU 名称（例如 `NVIDIA GeForce RTX 4070 Laptop GPU`）可以固定到指定显卡。
+在 `<friendlyname>` 中填写完整的 GPU 名称可指定渲染适配器。设为 `default` 或留空时，驱动会读取同一配置目录下 `adapter.txt` 的首行。文件缺失、首行留空或设为 `default` 时，由 Windows 选择适配器。如果找不到指定显卡，驱动会记录警告并交由 Windows 选择。
 
 ## 📺 支持的显示器参数
 

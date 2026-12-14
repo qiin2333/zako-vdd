@@ -9,7 +9,6 @@
 
 #include <algorithm>		// For sort
 #include <dxgi.h>		// For IDXGIAdapter, IDXGIFactory1
-#include <fstream>
 #include <string>
 #include <vector>
 #include <wrl/client.h>	// For ComPtr
@@ -63,61 +62,16 @@ class AdapterOption {
 public:
     bool hasTargetAdapter{}; // True only when a configured GPU name resolved to a specific adapter
     LUID adapterLuid{};      // Resolved adapter's unique identifier (LUID)
-    wstring target_name{};   // Configured GPU name, or L"default" when the OS picks the render adapter
+    wstring target_name{};   // Resolved or requested GPU name. Empty for the system default.
 
-    // Resolve the GPU name read from adapter.txt. A missing or empty file
-    // leaves the render adapter to the OS.
-    bool load(const wchar_t* path) {
-        ifstream ifs{ path };
-        string line;
-        if (ifs.is_open() && getline(ifs, line) && !line.empty()) {
-            return resolve(wstring(line.begin(), line.end()));
-        }
-
-        useOsDefault();
-        return false;
-    }
-
-    // Resolve the friendlyname configured in vdd_settings.xml
-    bool xmlprovide(const wstring& xtarg) {
-        return resolve(xtarg);
-    }
-
-    // Leave the render adapter choice to the OS. This performs no DXGI
-    // enumeration and apply() skips IddCxAdapterSetRenderAdapter, matching the
-    // reference IddSampleDriver.
-    void useOsDefault() {
-        hasTargetAdapter = false;
-        adapterLuid = LUID{};
-        target_name = L"default";
-    }
+    static AdapterOption fromSettings(const wstring& xmlName, const wstring& legacyFile);
 
     // Apply the adapter settings to the specified adapter
-    void apply(const IDDCX_ADAPTER& adapter) {
+    void apply(const IDDCX_ADAPTER& adapter) const {
         if (hasTargetAdapter && IDD_IS_FUNCTION_AVAILABLE(IddCxAdapterSetRenderAdapter)) {
             IDARG_IN_ADAPTERSETRENDERADAPTER arg{};
             arg.PreferredRenderAdapter = adapterLuid;
             IddCxAdapterSetRenderAdapter(adapter, &arg);
         }
-    }
-
-private:
-    // Find and set the adapter by its name. Resolution happens only when the
-    // user explicitly named a GPU.
-    bool resolve(const wstring& adapterName) {
-        auto gpus = getAvailableGPUs();
-
-        // Iterate through all available GPUs
-        for (const auto& gpu : gpus) {
-            if (_wcsicmp(gpu.name.c_str(), adapterName.c_str()) == 0) {
-                adapterLuid = gpu.desc.AdapterLuid; // Set the adapter LUID
-                target_name = gpu.name;
-                hasTargetAdapter = true; // Indicate that a target adapter is selected
-                return true;
-            }
-        }
-
-        useOsDefault();
-        return false;
     }
 };

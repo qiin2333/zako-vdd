@@ -1,14 +1,13 @@
 #include "DriverState.h"
 
 std::mutex g_Mutex;
-std::mutex g_DataMutex; // Protects monitorModes, display colour settings, numVirtualDisplays, gpuname
+std::mutex g_DataMutex; // Protects monitorModes, display colour settings, numVirtualDisplays, Options.Adapter
 std::mutex g_CursorSettingsMutex; // Publishes cursor capability fields as one snapshot
 WDFDEVICE g_GlobalDevice = nullptr;
 
 DriverOptions Options;
 std::vector<std::tuple<int, int, int, int>> monitorModes;
 UINT numVirtualDisplays = 1;
-std::wstring gpuname = L"";
 std::wstring confpath = []()
 {
 	wchar_t sysDrive[MAX_PATH];

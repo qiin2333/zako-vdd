@@ -25,7 +25,6 @@
 
 // Forward declarations for global variables
 extern UINT numVirtualDisplays;
-extern std::wstring gpuname;
 extern std::vector<std::tuple<int, int, int, int>> monitorModes;
 
 namespace Microsoft

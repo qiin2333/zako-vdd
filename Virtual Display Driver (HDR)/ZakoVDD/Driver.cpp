@@ -60,7 +60,7 @@ extern "C" const GUID GUID_DEVINTERFACE_ZAKO_VDD_CONTROL = ZAKO_VDD_CONTROL_GUID
 #pragma comment(lib, "shell32.lib")
 
 mutex g_Mutex;
-mutex g_DataMutex; // Protects monitorModes, s_KnownMonitorModes2, numVirtualDisplays, gpuname
+mutex g_DataMutex; // Protects monitorModes, s_KnownMonitorModes2, numVirtualDisplays, Options.Adapter
 WDFDEVICE g_GlobalDevice = nullptr;
 WDFWORKITEM g_CommandWorkItem = nullptr;
 HANDLE g_PipeThread = NULL;
@@ -114,7 +114,6 @@ struct
 vector<tuple<int, int, int, int>> monitorModes;
 vector<DISPLAYCONFIG_VIDEO_SIGNAL_INFO> s_KnownMonitorModes2;
 UINT numVirtualDisplays = 1;
-wstring gpuname = L"";
 wstring confpath = []()
 {
 	wchar_t sysDrive[MAX_PATH];
@@ -1434,32 +1433,29 @@ bool UpdateXmlDisplayCountSetting(int displayCount)
 	return true;
 }
 
-LUID getSetAdapterLuid()
+static AdapterOption GetRenderAdapterPreference()
 {
-	AdapterOption &adapterOption = Options.Adapter;
-
-	if (!adapterOption.hasTargetAdapter)
-	{
-		vddlog("e", "No Gpu Found/Selected");
-	}
-
-	return adapterOption.adapterLuid;
+	lock_guard<mutex> lock(g_DataMutex);
+	return Options.Adapter;
 }
 
 void GetGpuInfo()
 {
-	AdapterOption &adapterOption = Options.Adapter;
-
-	if (!adapterOption.hasTargetAdapter)
-	{
-		vddlog("e", "No GPU found or set.");
-		return;
-	}
-
 	try
 	{
+		const auto adapterOption = GetRenderAdapterPreference();
+		if (adapterOption.target_name.empty())
+		{
+			vddlog("i", "Render adapter: Windows default.");
+			return;
+		}
 		string utf8_desc = WStringToString(adapterOption.target_name);
-		LUID luid = getSetAdapterLuid();
+		if (!adapterOption.hasTargetAdapter)
+		{
+			vddlog("w", ("Configured GPU unavailable, using Windows default: " + utf8_desc).c_str());
+			return;
+		}
+		LUID luid = adapterOption.adapterLuid;
 		string logtext = "ASSIGNED GPU: " + utf8_desc +
 						 " (LUID: " + std::to_string(luid.LowPart) + "-" + std::to_string(luid.HighPart) + ")";
 		vddlog("i", logtext.c_str());
@@ -2714,7 +2710,7 @@ vector<string> split(string &input, char delimiter)
 	return result;
 }
 
-void loadSettings()
+void loadSettings(wstring &configuredGpu)
 {
 	const wstring settingsname = confpath + L"\\vdd_settings.xml";
 	const wstring &filename = settingsname;
@@ -2890,9 +2886,9 @@ void loadSettings()
 		{
 			lock_guard<mutex> dataLock(g_DataMutex);
 			numVirtualDisplays = monitorcount;
-			gpuname = gpuFriendlyName;
 			monitorModes = res;
 		}
+		configuredGpu = std::move(gpuFriendlyName);
 		vddlog("i", "Using vdd_settings.xml");
 		return;
 	}
@@ -4719,21 +4715,13 @@ void IndirectDeviceContext::InitAdapter()
 	}
 	m_AdapterReady.store(false, std::memory_order_release);
 
-	// Load settings and GPU configuration first
-	loadSettings();
-	logStream.str("");
-	if (gpuname.empty() || gpuname == L"default")
+	wstring configuredGpu;
+	loadSettings(configuredGpu);
+	auto preference = AdapterOption::fromSettings(configuredGpu, confpath + L"\\adapter.txt");
 	{
-		const wstring adaptername = confpath + L"\\adapter.txt";
-		Options.Adapter.load(adaptername.c_str());
-		logStream << "Attempting to Load GPU from adapter.txt";
+		lock_guard<mutex> lock(g_DataMutex);
+		Options.Adapter = std::move(preference);
 	}
-	else
-	{
-		Options.Adapter.xmlprovide(gpuname);
-		logStream << "Loading GPU from vdd_settings.xml";
-	}
-	vddlog("i", logStream.str().c_str());
 	GetGpuInfo();
 
 	// Validate EDID data before proceeding
@@ -4916,9 +4904,8 @@ void IndirectDeviceContext::InitAdapter()
 
 void IndirectDeviceContext::FinishInit()
 {
-	Options.Adapter.apply(m_Adapter);
+	GetRenderAdapterPreference().apply(m_Adapter);
 	m_AdapterReady.store(true, std::memory_order_release);
-	vddlog("i", "Applied Adapter configs.");
 	vddlog("i", "Adapter is ready for monitor commands.");
 	ScheduleQueuedCommandWorkItem();
 }

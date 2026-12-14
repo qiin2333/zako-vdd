@@ -61,57 +61,37 @@ inline vector<GPUInfo> getAvailableGPUs() {
 
 class AdapterOption {
 public:
-    bool hasTargetAdapter{}; // Indicates if a target adapter is selected
-    LUID adapterLuid{};      // Adapter's unique identifier (LUID)
-    wstring target_name{};   // Target adapter name
+    bool hasTargetAdapter{}; // True only when a configured GPU name resolved to a specific adapter
+    LUID adapterLuid{};      // Resolved adapter's unique identifier (LUID)
+    wstring target_name{};   // Resolved or requested GPU name. Empty for the system default.
 
-    // Select the best GPU based on dedicated video memory
-    wstring selectBestGPU() {
-        auto gpus = getAvailableGPUs();
-        if (gpus.empty()) {
-            return L""; // Error check for headless / vm
-        }
-
-        // Sort GPUs by dedicated video memory in descending order
-        sort(gpus.begin(), gpus.end(), CompareGPUs);
-        auto bestGPU = gpus.front(); // Get the GPU with the most memory
-
-        return bestGPU.name;
-    }
-
-    // Load friendlyname from a file OR select the best GPU 
-    void load(const wchar_t* path) {
-        ifstream ifs{ path };
-
-        if (!ifs.is_open()) {
-            target_name = selectBestGPU();
-        }
-        else {
+    static AdapterOption fromSettings(const wstring& xmlName, const wstring& legacyFile) {
+        AdapterOption preference;
+        preference.target_name = explicitName(xmlName);
+        if (preference.target_name.empty()) {
+            ifstream file(legacyFile.c_str());
             string line;
-            getline(ifs, line);
-            target_name.assign(line.begin(), line.end());
+            if (getline(file, line)) {
+                preference.target_name = explicitName(wstring(line.begin(), line.end()));
+            }
         }
 
-        // Find and set the adapter based on the target name
-        if (!findAndSetAdapter(target_name)) {
-            // If the adapter is not found, select the best GPU and retry
-            target_name = selectBestGPU();
-            findAndSetAdapter(target_name);
+        if (preference.target_name.empty()) {
+            return preference;
         }
-    }
-
-    // Set the target adapter from a given name and validate it
-    void xmlprovide(const wstring& xtarg) {
-        target_name = xtarg;
-        if (!findAndSetAdapter(target_name)) {
-            // If the adapter is not found, select the best GPU and retry
-            target_name = selectBestGPU();
-            findAndSetAdapter(target_name);
+        for (const auto& gpu : getAvailableGPUs()) {
+            if (_wcsicmp(gpu.name.c_str(), preference.target_name.c_str()) == 0) {
+                preference.target_name = gpu.name;
+                preference.adapterLuid = gpu.desc.AdapterLuid;
+                preference.hasTargetAdapter = true;
+                break;
+            }
         }
+        return preference;
     }
 
     // Apply the adapter settings to the specified adapter
-    void apply(const IDDCX_ADAPTER& adapter) {
+    void apply(const IDDCX_ADAPTER& adapter) const {
         if (hasTargetAdapter && IDD_IS_FUNCTION_AVAILABLE(IddCxAdapterSetRenderAdapter)) {
             IDARG_IN_ADAPTERSETRENDERADAPTER arg{};
             arg.PreferredRenderAdapter = adapterLuid;
@@ -120,20 +100,13 @@ public:
     }
 
 private:
-    // Find and set the adapter by its name
-    bool findAndSetAdapter(const wstring& adapterName) {
-        auto gpus = getAvailableGPUs();
-
-        // Iterate through all available GPUs
-        for (const auto& gpu : gpus) {
-            if (_wcsicmp(gpu.name.c_str(), adapterName.c_str()) == 0) {
-                adapterLuid = gpu.desc.AdapterLuid; // Set the adapter LUID
-                hasTargetAdapter = true; // Indicate that a target adapter is selected
-                return true;
-            }
+    static wstring explicitName(const wstring& value) {
+        const auto first = value.find_first_not_of(L" \t\r\n");
+        if (first == wstring::npos) {
+            return {};
         }
-
-        hasTargetAdapter = false; // Indicate that no target adapter is selected
-        return false;
+        const auto last = value.find_last_not_of(L" \t\r\n");
+        auto name = value.substr(first, last - first + 1);
+        return _wcsicmp(name.c_str(), L"default") == 0 ? wstring{} : name;
     }
 };

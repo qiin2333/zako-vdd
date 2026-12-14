@@ -4,6 +4,11 @@
         <count>1</count>
     </monitors>
     <gpu>
+        <!--
+        Set friendlyname to the full GPU name to specify a render adapter.
+        If it is empty or default, the first line of adapter.txt can supply the name.
+        Windows chooses the adapter when no name is supplied or the named GPU is unavailable.
+        -->
         <friendlyname>default</friendlyname>
     </gpu>
 	<global>

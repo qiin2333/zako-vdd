@@ -1,5 +1,4 @@
 #include "..\Driver.h"
-#include "..\Adapter\GpuAdapterSelection.h"
 #include "..\Adapter\GpuStatus.h"
 #include "..\Config\DriverSettings.h"
 #include "..\Core\DriverState.h"
@@ -12,6 +11,7 @@
 #include <exception>
 #include <string>
 #include <tuple>
+#include <utility>
 
 using namespace std;
 using namespace Microsoft::IndirectDisp;
@@ -78,16 +78,14 @@ IndirectDeviceContext::~IndirectDeviceContext()
 void IndirectDeviceContext::InitAdapter()
 {
 	loadSettings();
-	if (gpuname.empty() || SameGpuName(gpuname, L"default"))
+	const auto configuredGpu = [] {
+		lock_guard<mutex> lock(g_DataMutex);
+		return gpuname;
+	}();
+	auto preference = AdapterOption::fromSettings(configuredGpu, confpath + L"\\adapter.txt");
 	{
-		const wstring adaptername = confpath + L"\\adapter.txt";
-		Options.Adapter.load(adaptername.c_str());
-		VDD_LOG_INFO("Attempting to Load GPU from adapter.txt");
-	}
-	else
-	{
-		Options.Adapter.xmlprovide(gpuname);
-		VDD_LOG_INFO("Loading GPU from vdd_settings.xml");
+		lock_guard<mutex> lock(g_DataMutex);
+		Options.Adapter = std::move(preference);
 	}
 	// Avoid probing D3D11 render-adapter usability during UMDF D0 startup.
 	// Some Intel display stacks can hang WUDFHost while the virtual display
@@ -213,6 +211,10 @@ void IndirectDeviceContext::InitAdapter()
 
 void IndirectDeviceContext::FinishInit()
 {
-	Options.Adapter.apply(m_Adapter);
-	VDD_LOG_INFO("Applied Adapter configs.");
+	AdapterOption preference;
+	{
+		lock_guard<mutex> lock(g_DataMutex);
+		preference = Options.Adapter;
+	}
+	preference.apply(m_Adapter);
 }

@@ -77,6 +77,8 @@
 </vdd_settings>
 ```
 
+在 `<friendlyname>` 中填写完整的 GPU 名称可指定渲染适配器。设为 `default` 或留空时，驱动会读取同一配置目录下 `adapter.txt` 的首行。文件缺失、首行留空或设为 `default` 时，由 Windows 选择适配器。如果找不到指定显卡，驱动会记录警告并交由 Windows 选择。
+
 ## 📺 支持的显示器参数
 
 ### 分辨率支持

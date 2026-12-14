@@ -1,43 +1,42 @@
 #include "GpuStatus.h"
 
-#include "..\Core\DriverOptions.h"
+#include "..\Core\DriverState.h"
 #include "..\Logging\Logger.h"
 #include "..\Util\StringConversion.h"
 
-#include <AdapterOption.h>
 #include <exception>
 #include <string>
 
 using namespace std;
 
-extern DriverOptions Options;
-
 LUID getSetAdapterLuid()
 {
-	AdapterOption &adapterOption = Options.Adapter;
-
+	const auto &adapterOption = Options.Adapter;
 	if (!adapterOption.hasTargetAdapter)
 	{
 		VDD_LOG_ERROR("No Gpu Found/Selected");
 	}
-
 	return adapterOption.adapterLuid;
 }
 
 void GetGpuInfo()
 {
-	AdapterOption &adapterOption = Options.Adapter;
-
-	if (!adapterOption.hasTargetAdapter)
-	{
-		VDD_LOG_ERROR("No GPU found or set.");
-		return;
-	}
-
 	try
 	{
-		string utf8_desc = WStringToString(adapterOption.target_name);
-		LUID luid = getSetAdapterLuid();
+		lock_guard<mutex> lock(g_DataMutex);
+		const auto &adapterOption = Options.Adapter;
+		if (adapterOption.target_name.empty())
+		{
+			VDD_LOG_INFO("Render adapter: Windows default.");
+			return;
+		}
+		const auto utf8_desc = WStringToString(adapterOption.target_name);
+		if (!adapterOption.hasTargetAdapter)
+		{
+			VDD_LOG_WARNING_STREAM("Configured GPU unavailable, using Windows default: " << utf8_desc);
+			return;
+		}
+		const LUID luid = getSetAdapterLuid();
 		string logtext = "ASSIGNED GPU: " + utf8_desc +
 						 " (LUID: " + std::to_string(luid.LowPart) + "-" + std::to_string(luid.HighPart) + ")";
 		VDD_LOG_INFO(logtext.c_str());

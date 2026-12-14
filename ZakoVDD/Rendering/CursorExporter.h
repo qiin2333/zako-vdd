@@ -14,11 +14,14 @@ namespace IndirectDisp
 //
 // IddCx DDIs (including IddCxMonitorQueryHardwareCursor*) are not documented
 // as thread-safe with respect to other IddCx calls issued for the same
-// monitor, so all cursor queries run on the swap-chain processing thread.
-// SwapChainProcessor's frame loop wakes this exporter through the
-// IddCx-provided cursor data-available event and calls Poll(); there is no
-// dedicated worker thread and therefore no cursor work can outlive an
-// unassigned swap chain (see issue #8).
+// monitor, so every cursor query runs on the swap-chain processing thread,
+// serialized with that thread's swap-chain calls and ahead of its
+// WdfObjectDelete(swap chain). The other monitor DDIs (SetupHardwareCursor,
+// UpdateModes2, Departure) are still issued from the device context threads.
+// SwapChainProcessor's frame loop calls Poll() when IddCx signals the
+// cursor data-available event, after each processed frame and on an idle
+// fallback tick; there is no dedicated worker thread and therefore no cursor
+// work can outlive an unassigned swap chain (see issue #8).
 class CursorExporter
 {
 public:

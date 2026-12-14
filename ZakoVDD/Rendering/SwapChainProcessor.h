@@ -25,6 +25,13 @@ namespace Microsoft
 			                    unsigned int MonitorIndex, IDDCX_MONITOR Monitor, HANDLE hMouseEvent);
 			~SwapChainProcessor();
 
+			// Signals the worker and waits up to timeoutMs for it to exit. Returns
+			// true once the thread has exited, meaning the worker no longer touches
+			// the swap chain, the monitor or any exporter. A false return leaves the
+			// processor intact so the caller can keep it in a retirement list and try
+			// again later; the destructor repeats the wait without a bound.
+			bool Stop(DWORD timeoutMs);
+
 			void PublishModeMetadata(const DISPLAYCONFIG_VIDEO_SIGNAL_INFO &mode,
 			                         bool hasExpectedHdrState,
 			                         bool expectedIsHdr);
@@ -51,6 +58,8 @@ namespace Microsoft
 			unsigned int m_MonitorIndex;
 			std::unique_ptr<SharedFrameExporter> m_Exporter;
 			std::unique_ptr<CursorExporter> m_CursorExporter;
+			HRESULT m_LastCursorQueryStatus = S_OK;
+			ULONGLONG m_LastCursorPollTick = 0;
 		};
 	}
 }

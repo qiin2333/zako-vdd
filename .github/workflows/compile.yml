@@ -113,6 +113,10 @@ jobs:
         shell: cmd
         run: call tools\mode_refresh_test\build_consumer.bat
 
+      - name: Test swap-chain processor retirement
+        shell: cmd
+        run: call tools\swapchain_retirement_test\build_consumer.bat
+
       - name: Build Vulkan HDR diagnostics
         shell: cmd
         run: |

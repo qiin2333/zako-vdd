@@ -3,6 +3,7 @@
 #include "..\Driver.h"
 #include "..\Rendering\SwapChainProcessor.h"
 
+#include <condition_variable>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -52,6 +53,23 @@ namespace Microsoft
 			int RefreshMonitorModes(bool refreshMonitorDescription, bool reuseLiveDescriptions = false);
 
 		protected:
+		// IddCx arms a watchdog of about 5 s around EvtIddCxMonitorAssignSwapChain
+		// and EvtIddCxMonitorUnassignSwapChain and holds the monitor lock while
+		// they run (upstream Virtual-Display-Driver #531, from dump analysis). A
+		// worker blocked in WdfObjectDelete(swap chain) needs that lock to finish,
+		// so these callbacks must never wait for a worker without a bound. Assign
+		// also creates the D3D11 device, so its budget is tighter than Unassign's.
+		static constexpr DWORD UnassignJoinTimeoutMs = 1000;
+		static constexpr DWORD AssignJoinTimeoutMs = 500;
+		// Control paths run under no IddCx watchdog, but they hold m_monitorsMutex,
+		// so their wait is bounded too: a worker can only be stuck behind an IddCx
+		// callback that itself needs this lock.
+		static constexpr DWORD DestroyJoinTimeoutMs = 2000;
+		// Nothing notifies when a retired worker finally exits, so a wait for its
+		// retirement reaps in slices of this length instead of sleeping to its
+		// deadline.
+		static constexpr DWORD RetirementReapSliceMs = 10;
+
 			struct MonitorCreationParams
 			{
 				bool hasClientGuid = false;
@@ -65,6 +83,29 @@ namespace Microsoft
 
 			bool RecreateMonitor(unsigned int index);
 			bool UpdateTargetModesWithinDescription(unsigned int index, const std::vector<std::tuple<int, int, int, int>> &modes);
+
+		// Moves the processor for Monitor out of m_ProcessingThreads and counts it
+		// as retiring. The caller holds m_monitorsMutex. The count stays in place
+		// until the worker has actually exited, whether that happens inside
+		// RetireProcessor() or later in ReapRetiredProcessors().
+		std::unique_ptr<SwapChainProcessor> DetachProcessorLocked(IDDCX_MONITOR Monitor);
+		// Stops the worker with a bounded wait and destroys it once it has exited.
+		// Returns false if the worker was still busy; the processor is then kept in
+		// m_RetiredProcessors and still counted as retiring. The join may run with
+		// m_monitorsMutex held (control paths) or released (IddCx callbacks), but
+		// never holds m_RetirementMutex.
+		bool RetireProcessor(std::unique_ptr<SwapChainProcessor> processor, IDDCX_MONITOR Monitor, DWORD timeoutMs);
+		// Waits up to timeoutMs until no processor for Monitor is retiring.
+		bool WaitForProcessorRetirement(IDDCX_MONITOR Monitor, DWORD timeoutMs);
+		// Joins retired processors whose worker has exited by now. Stops at the
+		// caller's budget; busy workers never hold back the others.
+		void ReapRetiredProcessors(DWORD timeoutMs);
+		void FinishProcessorRetirement(IDDCX_MONITOR Monitor);
+		// Closes the monitor's cursor event so a new one can be set up, unless a
+		// worker that is still retiring may still wait on it. Returns whether the
+		// caller may export the cursor for the new assignment. The caller holds
+		// m_monitorsMutex.
+		bool ReleaseCursorEventLocked(IDDCX_MONITOR Monitor, bool previousWorkerRetired);
 
 			WDFDEVICE m_WdfDevice;
 			IDDCX_ADAPTER m_Adapter;
@@ -85,6 +126,16 @@ namespace Microsoft
 			std::map<IDDCX_MONITOR, bool> m_CommittedTargetHdrStates;
 			std::map<IDDCX_MONITOR, std::unique_ptr<SwapChainProcessor>> m_ProcessingThreads;
 			std::map<IDDCX_MONITOR, HANDLE> m_MouseEvents;
+		// Processors whose worker outlived a bounded stop. Owned by the context
+		// until ReapRetiredProcessors() can join them.
+		std::vector<std::pair<IDDCX_MONITOR, std::unique_ptr<SwapChainProcessor>>> m_RetiredProcessors;
+		// Detached processors per monitor whose worker has not exited yet. Guarded
+		// by m_RetirementMutex, which is never held while joining a worker or while
+		// taking m_monitorsMutex. Retirement therefore completes even while another
+		// thread holds m_monitorsMutex and waits on m_RetirementCv.
+		std::mutex m_RetirementMutex;
+		std::condition_variable m_RetirementCv;
+		std::map<IDDCX_MONITOR, unsigned int> m_RetiringProcessors;
 
 		public:
 			static const DISPLAYCONFIG_VIDEO_SIGNAL_INFO s_KnownMonitorModes[];

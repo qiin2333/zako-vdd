@@ -7,6 +7,14 @@
 using namespace std;
 using namespace Microsoft::WRL;
 
+namespace
+{
+	// Idle re-query cadence for the hardware cursor, see RunCore(). The exporter
+	// used to poll every 33 ms on its own thread; the fallback tick keeps that
+	// safety net for cursor changes IddCx does not signal.
+	constexpr DWORD CursorFallbackPollMs = 50;
+}
+
 namespace Microsoft
 {
 namespace IndirectDisp
@@ -83,39 +91,41 @@ SwapChainProcessor::SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, shared_ptr<Di
 SwapChainProcessor::~SwapChainProcessor()
 {
 	VDD_LOG_DEBUG("Destructing SwapChainProcessor:");
-	// Alert the swap-chain processing thread to terminate
-	// SetEvent(m_hTerminateEvent.Get()); changed for error handling + log purposes
+	// The worker owns a raw this pointer, so the destructor must not return
+	// until the thread has stopped touching object state.
+	Stop(INFINITE);
+}
 
-	if (SetEvent(m_hTerminateEvent.Get()))
+bool SwapChainProcessor::Stop(DWORD timeoutMs)
+{
+	if (!m_hThread.Get())
 	{
-		VDD_LOG_DEBUG("Terminate event signaled successfully.");
+		VDD_LOG_ERROR("No valid thread handle to wait for.");
+		return true;
 	}
-	else
+
+	// Alert the swap-chain processing thread to terminate
+	if (!SetEvent(m_hTerminateEvent.Get()))
 	{
 		VDD_LOG_ERROR_STREAM("Failed to signal terminate event. GetLastError: " << GetLastError());
 	}
 
-	if (m_hThread.Get())
+	const DWORD waitResult = WaitForSingleObject(m_hThread.Get(), timeoutMs);
+	switch (waitResult)
 	{
-		// The worker owns a raw this pointer, so the destructor must not return
-		// until the thread has stopped touching object state.
-		DWORD waitResult = WaitForSingleObject(m_hThread.Get(), INFINITE);
-		switch (waitResult)
-		{
-		case WAIT_OBJECT_0:
-			VDD_LOG_DEBUG("Thread terminated successfully.");
-			break;
-		case WAIT_ABANDONED:
-			VDD_LOG_ERROR_STREAM("Thread wait was abandoned. GetLastError: " << GetLastError());
-			break;
-		default:
-			VDD_LOG_ERROR_STREAM("Unexpected result from WaitForSingleObject: " << waitResult << ". GetLastError: " << GetLastError());
-			break;
-		}
-	}
-	else
-	{
-		VDD_LOG_ERROR("No valid thread handle to wait for.");
+	case WAIT_OBJECT_0:
+		VDD_LOG_DEBUG("Thread terminated successfully.");
+		return true;
+	case WAIT_TIMEOUT:
+		// The worker is still inside an IddCx call or WdfObjectDelete(swap chain).
+		// Those can only finish once the IddCx callback that holds the monitor
+		// lock has returned, so the caller must not keep waiting for them here.
+		VDD_LOG_WARNING_STREAM("Swap-chain worker did not stop within " << timeoutMs
+		                       << " ms; it will be reaped by a later lifecycle call");
+		return false;
+	default:
+		VDD_LOG_ERROR_STREAM("Unexpected result from WaitForSingleObject: " << waitResult << ". GetLastError: " << GetLastError());
+		return false;
 	}
 }
 
@@ -255,6 +265,17 @@ void SwapChainProcessor::PollCursor()
 	}
 
 	const HRESULT status = m_CursorExporter->Poll();
+	// Every attempt restarts the retry cadence in ServiceCursor().
+	m_LastCursorPollTick = GetTickCount64();
+	if (status == m_LastCursorQueryStatus)
+	{
+		// The idle fallback tick re-queries without a new signal, so an
+		// unchanged result is not logged again. The first failure and every
+		// change still are.
+		return;
+	}
+	m_LastCursorQueryStatus = status;
+
 	if (FAILED(status))
 	{
 		VDD_LOG_WARNING_STREAM("[VddCursor] Query failed for monitor=" << m_MonitorIndex
@@ -279,6 +300,15 @@ void SwapChainProcessor::ServiceCursor()
 	// there is cursor data to publish. Runs on the swap-chain processing thread
 	// together with all other IddCx calls for this monitor.
 	if (WaitForSingleObject(hCursorEvent, 0) == WAIT_OBJECT_0)
+	{
+		PollCursor();
+		return;
+	}
+
+	// A failed query consumed its signal, so nothing would re-query until the
+	// next cursor event or an idle tick, and while frames keep flowing there is
+	// no idle tick. Re-query on the fallback cadence after a failure.
+	if (FAILED(m_LastCursorQueryStatus) && GetTickCount64() - m_LastCursorPollTick >= CursorFallbackPollMs)
 	{
 		PollCursor();
 	}
@@ -343,6 +373,15 @@ void SwapChainProcessor::RunCore()
 	// Acquire and release buffers in a loop
 	for (;;)
 	{
+		// Terminate must be observed even while frames keep arriving. The
+		// E_PENDING wait below is the only other place the event is checked, so a
+		// worker that never runs out of frames would otherwise keep going after
+		// an unassign until IddCx's callback watchdog fires.
+		if (WaitForSingleObject(m_hTerminateEvent.Get(), 0) == WAIT_OBJECT_0)
+		{
+			break;
+		}
+
 		ComPtr<IDXGIResource> AcquiredBuffer;
 
 		// Ask for the next buffer from the producer
@@ -394,8 +433,12 @@ void SwapChainProcessor::RunCore()
 				waitHandles[waitHandleCount++] = hCursorEvent;
 			}
 
-			// Let the kernel wake us on the event.
-			DWORD WaitResult = WaitForMultipleObjects(waitHandleCount, waitHandles, FALSE, INFINITE);
+			// Let the kernel wake us on the event. With a cursor exporter the wait
+			// is bounded: a cursor change that did not signal
+			// hNewCursorDataAvailable is picked up by the fallback tick below
+			// instead of staying stale until the next signal.
+			const DWORD waitTimeoutMs = hasCursorWait ? CursorFallbackPollMs : INFINITE;
+			DWORD WaitResult = WaitForMultipleObjects(waitHandleCount, waitHandles, FALSE, waitTimeoutMs);
 
 			if (WaitResult == WAIT_OBJECT_0)
 			{
@@ -411,6 +454,12 @@ void SwapChainProcessor::RunCore()
 			{
 				// New hardware-cursor data; query it on this thread, then keep
 				// waiting for the next frame.
+				PollCursor();
+				continue;
+			}
+			else if (WaitResult == WAIT_TIMEOUT)
+			{
+				// Idle fallback tick, see CursorFallbackPollMs.
 				PollCursor();
 				continue;
 			}

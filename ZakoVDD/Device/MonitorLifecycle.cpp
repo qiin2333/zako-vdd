@@ -235,20 +235,28 @@ bool IndirectDeviceContext::DestroyMonitor(unsigned int index)
 
 	try
 	{
+		// Join processors whose bounded stop expired in an earlier callback and
+		// have exited since. Without blocking: a worker for another monitor that
+		// is still busy must not delay this monitor's destruction.
+		ReapRetiredProcessors(0);
+
+		// Nothing may call into IddCx for this monitor once it departs, so its
+		// worker must be gone before IddCxMonitorDeparture. A worker can only be
+		// stuck behind an IddCx callback for this monitor, and that callback
+		// needs m_monitorsMutex, which this thread holds. Waiting without a bound
+		// would therefore deadlock both; give up instead and keep the monitor for
+		// a later retry, like a failed departure below.
+		if (!WaitForProcessorRetirement(hMonitor, DestroyJoinTimeoutMs) ||
+		    !RetireProcessor(DetachProcessorLocked(hMonitor), hMonitor, DestroyJoinTimeoutMs))
+		{
+			VDD_LOG_ERROR_STREAM("Swap-chain worker for monitor index " << index
+			                     << " is still stopping; retaining monitor for a later retry");
+			return false;
+		}
+
 		// Quiesce resources that can reference the monitor before asking IddCx
 		// to destroy it. Persistent bookkeeping is retained until departure
 		// succeeds so a failed attempt remains retryable.
-		{
-			auto scIt = m_ProcessingThreads.find(hMonitor);
-			if (scIt != m_ProcessingThreads.end())
-			{
-				VDD_LOG_DEBUG("Stopping SwapChain processing thread before monitor destruction");
-				scIt->second.reset();
-				m_ProcessingThreads.erase(scIt);
-				VDD_LOG_DEBUG("SwapChain processing thread stopped");
-			}
-		}
-
 		{
 			auto meIt = m_MouseEvents.find(hMonitor);
 			if (meIt != m_MouseEvents.end())

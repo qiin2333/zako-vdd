@@ -220,46 +220,23 @@ HRESULT CursorExporter::Poll()
 
 	CursorQueryResult queryResult = {};
 
-	// Bounded retry for transient query failures. Reconnect / teardown /
-	// re-init transitions can briefly report the path as not in topology, and
-	// the old 33 ms polling no longer hides that: if no further cursor data
-	// arrives IddCx will not re-signal the event, so a single-shot failure
-	// would leave the shared mapping stale forever. A handful of short
-	// retries is safe here because the caller is the swap-chain processing
-	// thread, which guarantees the swap chain is still assigned.
-	constexpr UINT CursorQueryRetryCount = 3;
-	constexpr DWORD CursorQueryRetryDelayMs = 20;
-
 	IDARG_IN_QUERY_HWCURSOR queryInArgs = {};
-	auto PrepareQueryArgs = [&]()
-	{
-		queryInArgs = {};
-		queryInArgs.LastShapeId = m_LastShapeId;
-		queryInArgs.ShapeBufferSizeInBytes = static_cast<UINT>(m_ShapeBuffer.size());
-		queryInArgs.pShapeBuffer = m_ShapeBuffer.data();
-	};
+	queryInArgs.LastShapeId = m_LastShapeId;
+	queryInArgs.ShapeBufferSizeInBytes = static_cast<UINT>(m_ShapeBuffer.size());
+	queryInArgs.pShapeBuffer = m_ShapeBuffer.data();
 
-	PrepareQueryArgs();
-	HRESULT queryStatus = QueryHardwareCursor(queryApi,
-	                                          m_Monitor,
-	                                          queryInArgs,
-	                                          m_LastX,
-	                                          m_LastY,
-	                                          m_LastPositionId,
-	                                          queryResult);
-	for (UINT attempt = 1; FAILED(queryStatus) && attempt < CursorQueryRetryCount; ++attempt)
-	{
-		Sleep(CursorQueryRetryDelayMs);
-		PrepareQueryArgs();
-		queryStatus = QueryHardwareCursor(queryApi,
-		                                  m_Monitor,
-		                                  queryInArgs,
-		                                  m_LastX,
-		                                  m_LastY,
-		                                  m_LastPositionId,
-		                                  queryResult);
-	}
-
+	// One query and no retry delay. Poll() runs on the swap-chain processing
+	// thread, so sleeping here would stall frame delivery. A failure such as
+	// STATUS_GRAPHICS_PATH_NOT_IN_TOPOLOGY is a normal transient result while a
+	// path is reconfigured; the next cursor event or the idle fallback tick in
+	// SwapChainProcessor::RunCore() queries again.
+	const HRESULT queryStatus = QueryHardwareCursor(queryApi,
+	                                                m_Monitor,
+	                                                queryInArgs,
+	                                                m_LastX,
+	                                                m_LastY,
+	                                                m_LastPositionId,
+	                                                queryResult);
 	if (FAILED(queryStatus))
 	{
 		return queryStatus;

@@ -85,9 +85,7 @@ public:
 
     // Leave the render adapter choice to the OS. This performs no DXGI
     // enumeration and apply() skips IddCxAdapterSetRenderAdapter, matching the
-    // reference IddSampleDriver. The former "best GPU" fallback picked the
-    // adapter with the most dedicated video memory, which on hybrid laptops is
-    // the discrete GPU that is still asleep while the adapter is starting.
+    // reference IddSampleDriver.
     void useOsDefault() {
         hasTargetAdapter = false;
         adapterLuid = LUID{};
@@ -104,9 +102,8 @@ public:
     }
 
 private:
-    // Find and set the adapter by its name. DXGI enumeration calls back into
-    // dxgkrnl, so it runs only when the user explicitly named a GPU and never
-    // as a side effect of adapter start.
+    // Find and set the adapter by its name. Resolution happens only when the
+    // user explicitly named a GPU.
     bool resolve(const wstring& adapterName) {
         auto gpus = getAvailableGPUs();
 

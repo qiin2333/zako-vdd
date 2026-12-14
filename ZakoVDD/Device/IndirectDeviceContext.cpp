@@ -79,12 +79,10 @@ IndirectDeviceContext::~IndirectDeviceContext()
 void IndirectDeviceContext::InitAdapter()
 {
 	loadSettings();
-	// This runs inside the UMDF D0Entry callback while dxgkrnl is still starting
-	// this adapter. With friendlyname=default (or no adapter.txt) nothing here
-	// may touch DXGI: enumerating adapters from inside the display adapter's own
-	// PnP start can block WUDFHost until the UMDF PnP/power timeout (60 s)
-	// expires, which is the one-minute stall some Windows 11 laptops see at
-	// boot. Only an explicitly named GPU is resolved through DXGI.
+	// Initialization mechanism: the render adapter preference is resolved on
+	// demand. With friendlyname=default (or no adapter.txt) the OS picks the
+	// render adapter and nothing here touches DXGI; only an explicitly named
+	// GPU is resolved through DXGI.
 	bool gpuResolved;
 	if (gpuname.empty() || SameGpuName(gpuname, L"default"))
 	{

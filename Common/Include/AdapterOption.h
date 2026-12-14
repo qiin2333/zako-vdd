@@ -63,7 +63,8 @@ public:
             }
         }
 
-        // Avoid enumerating GPUs from D0Entry unless the user requested one.
+        // The render adapter stays on the OS default unless a configuration
+        // file names an adapter.
         if (option.target_name.empty()) {
             return option;
         }

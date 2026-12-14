@@ -1,11 +1,15 @@
 #pragma once
 
 #include <string>
+#include <tuple>
 #include <vector>
 #include <windows.h>
 
 bool IsKnownEdidProfileSetting(const std::wstring &settingValue);
 void ApplyEdidProfileSetting(const std::wstring &settingValue);
+// The template and its source must be read together under s_EdidMapMutex.
+bool KnownMonitorEdidIsBuiltIn();
+void ApplyRequestedEdidResolution(std::vector<BYTE> &edid, const std::vector<std::tuple<int, int, int, int>> &modes, bool isBuiltIn, const std::wstring &requested);
 
 void ModifyEdidSerialNumber(std::vector<BYTE> &edid, const GUID &clientGuid);
 BYTE CalculateEdidChecksum(const std::vector<BYTE> &edid);

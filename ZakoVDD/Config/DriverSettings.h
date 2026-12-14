@@ -12,4 +12,4 @@ bool UpdateXmlDisplayCountSetting(int displayCount);
 
 bool initpath();
 void LoadDriverSettings();
-void loadSettings(std::wstring &configuredGpu);
+void loadSettings();

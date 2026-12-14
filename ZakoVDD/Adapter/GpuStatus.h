@@ -1,6 +1,6 @@
 #pragma once
 
-class AdapterOption;
+#include <windows.h>
 
-AdapterOption GetRenderAdapterPreference();
+LUID getSetAdapterLuid();
 void GetGpuInfo();

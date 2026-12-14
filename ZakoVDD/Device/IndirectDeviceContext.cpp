@@ -77,8 +77,11 @@ IndirectDeviceContext::~IndirectDeviceContext()
 
 void IndirectDeviceContext::InitAdapter()
 {
-	wstring configuredGpu;
-	loadSettings(configuredGpu);
+	loadSettings();
+	const auto configuredGpu = [] {
+		lock_guard<mutex> lock(g_DataMutex);
+		return gpuname;
+	}();
 	auto preference = AdapterOption::fromSettings(configuredGpu, confpath + L"\\adapter.txt");
 	{
 		lock_guard<mutex> lock(g_DataMutex);
@@ -208,5 +211,10 @@ void IndirectDeviceContext::InitAdapter()
 
 void IndirectDeviceContext::FinishInit()
 {
-	GetRenderAdapterPreference().apply(m_Adapter);
+	AdapterOption preference;
+	{
+		lock_guard<mutex> lock(g_DataMutex);
+		preference = Options.Adapter;
+	}
+	preference.apply(m_Adapter);
 }

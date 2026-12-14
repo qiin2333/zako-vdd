@@ -9,6 +9,7 @@
 
 #include <algorithm>		// For sort
 #include <dxgi.h>		// For IDXGIAdapter, IDXGIFactory1
+#include <fstream>
 #include <string>
 #include <vector>
 #include <wrl/client.h>	// For ComPtr
@@ -64,7 +65,30 @@ public:
     LUID adapterLuid{};      // Resolved adapter's unique identifier (LUID)
     wstring target_name{};   // Resolved or requested GPU name. Empty for the system default.
 
-    static AdapterOption fromSettings(const wstring& xmlName, const wstring& legacyFile);
+    static AdapterOption fromSettings(const wstring& xmlName, const wstring& legacyFile) {
+        AdapterOption preference;
+        preference.target_name = explicitName(xmlName);
+        if (preference.target_name.empty()) {
+            ifstream file(legacyFile.c_str());
+            string line;
+            if (getline(file, line)) {
+                preference.target_name = explicitName(wstring(line.begin(), line.end()));
+            }
+        }
+
+        if (preference.target_name.empty()) {
+            return preference;
+        }
+        for (const auto& gpu : getAvailableGPUs()) {
+            if (_wcsicmp(gpu.name.c_str(), preference.target_name.c_str()) == 0) {
+                preference.target_name = gpu.name;
+                preference.adapterLuid = gpu.desc.AdapterLuid;
+                preference.hasTargetAdapter = true;
+                break;
+            }
+        }
+        return preference;
+    }
 
     // Apply the adapter settings to the specified adapter
     void apply(const IDDCX_ADAPTER& adapter) const {
@@ -73,5 +97,16 @@ public:
             arg.PreferredRenderAdapter = adapterLuid;
             IddCxAdapterSetRenderAdapter(adapter, &arg);
         }
+    }
+
+private:
+    static wstring explicitName(const wstring& value) {
+        const auto first = value.find_first_not_of(L" \t\r\n");
+        if (first == wstring::npos) {
+            return {};
+        }
+        const auto last = value.find_last_not_of(L" \t\r\n");
+        auto name = value.substr(first, last - first + 1);
+        return _wcsicmp(name.c_str(), L"default") == 0 ? wstring{} : name;
     }
 };

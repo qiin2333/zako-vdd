@@ -155,7 +155,7 @@ void LoadDriverSettings()
 	VDD_LOG_INFO((string("Legacy named frame-channel export: ") + (legacyNamedFrameChannel ? "enabled" : "disabled")).c_str());
 }
 
-void loadSettings(wstring &configuredGpu)
+void loadSettings()
 {
 	const wstring settingsname = confpath + L"\\vdd_settings.xml";
 	const wstring &filename = settingsname;
@@ -297,9 +297,9 @@ void loadSettings(wstring &configuredGpu)
 		{
 			lock_guard<mutex> dataLock(g_DataMutex);
 			numVirtualDisplays = monitorcount;
+			gpuname = gpuFriendlyName;
 			monitorModes = res;
 		}
-		configuredGpu = gpuFriendlyName;
 		VDD_LOG_INFO("Using vdd_settings.xml");
 		return;
 	}

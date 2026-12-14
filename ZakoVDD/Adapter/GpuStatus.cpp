@@ -9,17 +9,22 @@
 
 using namespace std;
 
-AdapterOption GetRenderAdapterPreference()
+LUID getSetAdapterLuid()
 {
-	lock_guard<mutex> lock(g_DataMutex);
-	return Options.Adapter;
+	const auto &adapterOption = Options.Adapter;
+	if (!adapterOption.hasTargetAdapter)
+	{
+		VDD_LOG_ERROR("No Gpu Found/Selected");
+	}
+	return adapterOption.adapterLuid;
 }
 
 void GetGpuInfo()
 {
 	try
 	{
-		const auto adapterOption = GetRenderAdapterPreference();
+		lock_guard<mutex> lock(g_DataMutex);
+		const auto &adapterOption = Options.Adapter;
 		if (adapterOption.target_name.empty())
 		{
 			VDD_LOG_INFO("Render adapter: Windows default.");
@@ -31,7 +36,7 @@ void GetGpuInfo()
 			VDD_LOG_WARNING_STREAM("Configured GPU unavailable, using Windows default: " << utf8_desc);
 			return;
 		}
-		const LUID luid = adapterOption.adapterLuid;
+		const LUID luid = getSetAdapterLuid();
 		string logtext = "ASSIGNED GPU: " + utf8_desc +
 						 " (LUID: " + std::to_string(luid.LowPart) + "-" + std::to_string(luid.HighPart) + ")";
 		VDD_LOG_INFO(logtext.c_str());

@@ -50,7 +50,7 @@ static bool HasExplicitGpuPreference(const wstring &gpuName)
 	return !gpuName.empty() && !SameGpuName(gpuName, L"default");
 }
 
-static wstring ReadAdapterPreferenceFile(const wstring &path)
+wstring ReadAdapterPreferenceFile(const wstring &path)
 {
 	ifstream ifs{path.c_str()};
 	if (!ifs.is_open())
@@ -61,44 +61,6 @@ static wstring ReadAdapterPreferenceFile(const wstring &path)
 	string line;
 	getline(ifs, line);
 	return wstring(line.begin(), line.end());
-}
-
-static wstring ExplicitGpuName(const wstring &value)
-{
-	const auto first = value.find_first_not_of(L" \t\r\n");
-	if (first == wstring::npos)
-	{
-		return {};
-	}
-	const auto last = value.find_last_not_of(L" \t\r\n");
-	auto name = value.substr(first, last - first + 1);
-	return HasExplicitGpuPreference(name) ? name : wstring{};
-}
-
-AdapterOption AdapterOption::fromSettings(const wstring &xmlName, const wstring &legacyFile)
-{
-	AdapterOption option;
-	option.target_name = ExplicitGpuName(xmlName);
-	if (option.target_name.empty())
-	{
-		option.target_name = ExplicitGpuName(ReadAdapterPreferenceFile(legacyFile));
-	}
-	if (option.target_name.empty())
-	{
-		return option;
-	}
-
-	for (const auto &gpu : getAvailableGPUs())
-	{
-		if (SameGpuName(gpu.name, option.target_name))
-		{
-			option.target_name = gpu.name;
-			option.adapterLuid = gpu.desc.AdapterLuid;
-			option.hasTargetAdapter = true;
-			break;
-		}
-	}
-	return option;
 }
 
 static string FormatAdapterLogName(const wstring &adapterName, const LUID &adapterLuid)

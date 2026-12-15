@@ -29,6 +29,10 @@ IndirectDeviceContext::~IndirectDeviceContext()
 
 	try
 	{
+		// Processors kept by a bounded stop earlier are joined here; nothing
+		// else runs at this point.
+		ReapRetiredProcessors(INFINITE);
+
 		for (auto &pair : m_ProcessingThreads)
 		{
 			VDD_LOG_DEBUG("Stopping SwapChain processing thread in destructor");

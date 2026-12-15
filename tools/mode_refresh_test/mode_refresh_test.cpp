@@ -48,6 +48,8 @@ static uintptr_t nextHandle = 100;
 static map<IDDCX_MONITOR, unsigned> handleIndex;
 static set<unsigned> failArrival;
 static set<unsigned> throwOnCreate;
+static set<IDDCX_MONITOR> stuckWorkers;
+static vector<unsigned> departureCalls;
 #define Sleep(ms) ((void)(ms))
 #define IDD_IS_FUNCTION_AVAILABLE(name) apiAvailable
 struct IDDCX_TARGET_MODE2 { Mode payload; };
@@ -92,6 +94,7 @@ static LONG IddCxMonitorArrival(IDDCX_MONITOR handle,IDARG_OUT_MONITORARRIVAL*) 
 }
 static LONG IddCxMonitorDeparture(IDDCX_MONITOR handle) {
     const auto index=handleIndex.at(handle);
+    departureCalls.push_back(index);
     return failDestroy.count(index)?STATUS_UNSUCCESSFUL:STATUS_SUCCESS;
 }
 static void WdfObjectDelete(IDDCX_MONITOR) {}
@@ -128,6 +131,20 @@ public:
     map<IDDCX_MONITOR,bool> m_CommittedTargetHdrStates;
     map<IDDCX_MONITOR,unique_ptr<Worker>> m_ProcessingThreads;
     map<IDDCX_MONITOR,HANDLE> m_MouseEvents;
+    // Retirement doubles: processors detach from the map and stop at once,
+    // unless their monitor is in stuckWorkers, which models a worker that is
+    // still inside an IddCx call after its bounded stop expired.
+    static constexpr DWORD DestroyJoinTimeoutMs = 2000;
+    void ReapRetiredProcessors(DWORD) {}
+    bool WaitForProcessorRetirement(IDDCX_MONITOR monitor, DWORD) { return !stuckWorkers.count(monitor); }
+    unique_ptr<Worker> DetachProcessorLocked(IDDCX_MONITOR monitor) {
+        auto it=m_ProcessingThreads.find(monitor);
+        if(it==m_ProcessingThreads.end()) return nullptr;
+        auto worker=std::move(it->second);
+        m_ProcessingThreads.erase(it);
+        return worker;
+    }
+    bool RetireProcessor(unique_ptr<Worker> worker,IDDCX_MONITOR,DWORD) { worker.reset(); return true; }
     static vector<BYTE> s_KnownMonitorEdid;
     int RefreshMonitorModes(bool refreshMonitorDescription, bool reuseLiveDescriptions = false);
     bool UpdateTargetModesWithinDescription(unsigned index, const Modes& modes);
@@ -160,6 +177,7 @@ static void Reset() {
     monitorModes=ABCModes;apiAvailable=true;updateStatus.clear();submittedModes.clear();handleIndex.clear();
     failCreate.clear();failDestroy.clear();failArrival.clear();throwOnCreate.clear();
     updateCalls.clear();createCalls.clear();s_ClientGuidEdidMap.clear();s_MonitorHdrSettingsMap.clear();
+    stuckWorkers.clear();departureCalls.clear();
 }
 static void Command(IndirectDeviceContext& context,const Modes& modes) {
     wstring param;
@@ -245,6 +263,13 @@ int main() {
         IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);wrapper.pContext=&ctx;
         HandleRefreshModesCommand(nullptr);
         Require(updateCalls.empty() && createCalls.size()==1,"forced refresh reused monitor");
+    });
+    test("worker_still_stopping_retains_monitor",[]{
+        IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);auto handle=ctx.m_Monitors.at(0);
+        stuckWorkers.insert(handle);
+        Require(!ctx.DestroyMonitor(0) && ctx.m_Monitors.at(0)==handle && departureCalls.empty(),"departed while worker still stopping");
+        stuckWorkers.clear();
+        Require(ctx.DestroyMonitor(0) && ctx.m_Monitors.count(0)==0 && departureCalls==vector<unsigned>{0},"retry after worker exit did not depart");
     });
     cout<<"RESULT passed="<<passed<<" failed="<<failed<<'\n';
     return failed?1:0;

@@ -125,7 +125,7 @@ namespace Microsoft
             bool HasActiveMonitor() const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return !m_Monitors.empty(); }
             bool HasMonitor(unsigned int index) const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return m_Monitors.count(index) > 0; }
             void UnassignAllSwapChains();
-            void DestroyAllMonitors();
+            bool DestroyAllMonitors();
 
             // Publish the current monitorModes list to all live monitors.
             //

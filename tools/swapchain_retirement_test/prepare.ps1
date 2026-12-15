@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $outputDir = Join-Path $PSScriptRoot 'build'
 New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
 
@@ -11,9 +11,9 @@ function Extract([string]$path, [string]$start, [string]$end, [string]$output) {
     if ($first -lt 0) { throw "Missing start marker in $path" }
     $last = if ($end) { $text.IndexOf($end, $first) } else { $text.Length }
     if ($last -lt $first) { throw "Missing end marker in $path" }
-    $text.Substring($first, $last - $first) | Set-Content -Encoding utf8 (Join-Path $outputDir $output)
+    $text.Substring($first, $last - $first) | Set-Content -LiteralPath (Join-Path $outputDir $output) -Encoding utf8
 }
 
 $driver = 'Virtual Display Driver (HDR)/ZakoVDD/Driver.cpp'
 Extract $driver 'SwapChainProcessor::~SwapChainProcessor()' 'void SwapChainProcessor::PublishModeMetadata(' 'stop.inc'
-Extract $driver 'void IndirectDeviceContext::UnassignSwapChain(' 'void IndirectDeviceContext::DestroyAllMonitors(' 'retirement.inc'
+Extract $driver 'void IndirectDeviceContext::UnassignSwapChain(' 'bool IndirectDeviceContext::DestroyAllMonitors(' 'retirement.inc'

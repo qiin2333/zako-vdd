@@ -5375,7 +5375,10 @@ void IndirectDeviceContext::AssignSwapChain(IDDCX_MONITOR Monitor, IDDCX_SWAPCHA
 			}
 		}
 
-		m_ProcessingThreads[Monitor] = std::unique_ptr<SwapChainProcessor>(new SwapChainProcessor(SwapChain, Device, NewFrameEvent, monitorIndex));
+		// If a previous processor for this monitor is still retiring, skip creating
+		// SharedFrameExporter so it does not collide on Global\ZakoVDD_Frame_<index>.
+		const unsigned int exportMonitorIndex = cursorAvailable ? monitorIndex : 0xFFFFFFFFu;
+		m_ProcessingThreads[Monitor] = std::unique_ptr<SwapChainProcessor>(new SwapChainProcessor(SwapChain, Device, NewFrameEvent, exportMonitorIndex));
 
 		auto procIt = m_ProcessingThreads.find(Monitor);
 		if (procIt != m_ProcessingThreads.end() && procIt->second)
@@ -5594,13 +5597,13 @@ std::unique_ptr<SwapChainProcessor> IndirectDeviceContext::DetachProcessorLocked
 		return nullptr;
 	}
 
-	auto processor = std::move(scIt->second);
-	m_ProcessingThreads.erase(scIt);
-	if (processor)
+	if (scIt->second)
 	{
 		std::lock_guard<std::mutex> retirementLock(m_RetirementMutex);
 		++m_RetiringProcessors[Monitor];
 	}
+	auto processor = std::move(scIt->second);
+	m_ProcessingThreads.erase(scIt);
 	return processor;
 }
 
@@ -5673,12 +5676,16 @@ void IndirectDeviceContext::ReapRetiredProcessors(DWORD timeoutMs)
 		// Non-blocking pass over every entry, so a busy worker for one monitor
 		// cannot hold back workers of other monitors that have already exited.
 		bool reaped = false;
-		for (size_t index = 0; index < m_RetiredProcessors.size();)
+		for (size_t index = 0;;)
 		{
 			IDDCX_MONITOR monitor = nullptr;
 			std::unique_ptr<SwapChainProcessor> processor;
 			{
 				std::lock_guard<std::mutex> retirementLock(m_RetirementMutex);
+				if (index >= m_RetiredProcessors.size())
+				{
+					break;
+				}
 				monitor = m_RetiredProcessors[index].first;
 				processor = std::move(m_RetiredProcessors[index].second);
 				m_RetiredProcessors.erase(m_RetiredProcessors.begin() + index);
@@ -5767,11 +5774,12 @@ bool IndirectDeviceContext::ReleaseCursorEventLocked(IDDCX_MONITOR Monitor, bool
 	return true;
 }
 
-void IndirectDeviceContext::DestroyAllMonitors()
+bool IndirectDeviceContext::DestroyAllMonitors()
 {
 	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
 
 	vddlog("i", "Destroying all monitors.");
+	bool allDestroyed = true;
 	// Get a copy of the keys to iterate safely
 	vector<unsigned int> indices;
 	for (const auto &pair : m_Monitors)
@@ -5780,12 +5788,16 @@ void IndirectDeviceContext::DestroyAllMonitors()
 	}
 	for (unsigned int idx : indices)
 	{
-		DestroyMonitor(idx);
+		if (!DestroyMonitor(idx))
+		{
+			allDestroyed = false;
+		}
 		if (!m_Monitors.empty())
 		{
 			Sleep(50);
 		}
 	}
+	return allDestroyed;
 }
 
 bool IndirectDeviceContext::RecreateMonitor(unsigned int index)

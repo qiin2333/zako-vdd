@@ -44,6 +44,7 @@ jobs:
 
       - name: Test swap-chain processor retirement
         shell: cmd
+        timeout-minutes: 5
         run: call tools\swapchain_retirement_test\build_consumer.bat
 
       - name: Setup MSBuild

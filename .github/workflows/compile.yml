@@ -42,6 +42,10 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/Test-DriverVersionPolicy.ps1
 
+      - name: Test swap-chain processor retirement
+        shell: cmd
+        run: call tools\swapchain_retirement_test\build_consumer.bat
+
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
         with:

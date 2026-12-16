@@ -275,12 +275,12 @@ void SharedFrameExporter::PushFrame(IDXGIResource* acquired,
 
 	D3D11_TEXTURE2D_DESC srcDesc = {};
 	srcTex->GetDesc(&srcDesc);
-	// Advanced color (Windows 11 ACM delivering SDR content) presents frames
-	// as linear scRGB: FP16 with RGB_FULL_G10_NONE_P709. That is not the HDR
-	// tone-mapping signal (G2084), so never export it with IsHdr=1; consumers
-	// read FP16 + IsHdr=0 as linear scRGB SDR.
+	// Both ACM SDR and HDR desktops can supply FP16 scRGB surfaces. Only a
+	// committed SDR wire format identifies the ACM case; an HDR wire signal
+	// can be G2084/P2020 while the acquired surface remains G10/P709.
 	const bool isAcmLinearScRgb = srcDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
-	                              surfaceColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+	                              surfaceColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 &&
+	                              m_HasExpectedHdrState && !m_ExpectedIsHdr;
 	const bool isHdr = hasSurfaceColorSpace
 		? (IsHdrSurfaceColorSpace(surfaceColorSpace) && !isAcmLinearScRgb)
 		: (m_HasExpectedHdrState ? m_ExpectedIsHdr : m_CachedIsHdr);

@@ -148,6 +148,8 @@ public:
     static constexpr DWORD RetirementReapSliceMs = 5;
     void* m_Adapter=nullptr;
     map<unsigned,int> m_MonitorCreationParams,m_MonitorDescriptionModes,m_PendingMonitorModeRecreation;
+    // Signalled by the test-only checkpoint in the extracted lock loop.
+    Event callbackBlocked{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
     #include "registration.inc"
     function<bool(unsigned,IDDCX_MONITOR)> onDeparture;
     vector<unsigned> started;
@@ -245,17 +247,11 @@ int main() {
         auto& worker=ctx.m_ProcessingThreads[handle];
         worker=make_unique<SwapChainProcessor>(false);
         worker->Start();
-        Event entered,returned;
-        entered.Attach(CreateEventW(nullptr,TRUE,FALSE,nullptr));
-        returned.Attach(CreateEventW(nullptr,TRUE,FALSE,nullptr));
-        Require(entered.Get() && returned.Get(),"event creation failed");
+        Require(ctx.callbackBlocked.Get()!=nullptr,"event creation failed");
         thread callback([&]{
-            SetEvent(entered.Get());
             VirtualDisplayDriverEvtIddCxMonitorSetDefaultHdrMetadata(handle,nullptr);
-            SetEvent(returned.Get());
         });
-        const auto ready=WaitForSingleObject(entered.Get(),2000);
-        const auto queued=WaitForSingleObject(returned.Get(),20);
+        const auto blocked=WaitForSingleObject(ctx.callbackBlocked.Get(),2000);
         {
             lock_guard<mutex> lock(s_HdrSettingsMutex);
             s_MonitorHdrSettingsMap[handle]={650.0f,0.005f,270.0f};
@@ -264,7 +260,7 @@ int main() {
         callback.join();
         const auto configured=s_MonitorHdrSettingsMap.at(handle);
         s_MonitorHdrSettingsMap.clear();
-        Require(ready==WAIT_OBJECT_0 && queued==WAIT_TIMEOUT,"callback did not wait for creation");
+        Require(blocked==WAIT_OBJECT_0,"HDR callback never contended on the creation lock");
         Require(configured.maxNits==650.0f && configured.minNits==0.005f && configured.maxFALL==270.0f,"overwrote configured HDR luminance");
         Require(worker->hdrUpdates==1 && worker->published.maxNits==650.0f &&
                 worker->published.minNits==0.005f && worker->published.maxFALL==270.0f,"published default luminance");
@@ -319,20 +315,14 @@ int main() {
         IndirectDeviceContext ctx;
         int handle=0;
         ctx.m_Monitors[0]={&handle,1,true};
-        Event started;
-        started.Attach(CreateEventW(nullptr,TRUE,FALSE,nullptr));
-        Require(started.Get()!=nullptr,"event creation failed");
+        Require(ctx.callbackBlocked.Get()!=nullptr,"event creation failed");
         NTSTATUS status=STATUS_UNSUCCESSFUL;
         unique_lock lock(ctx.m_monitorsMutex);
-        thread callback([&]{
-            SetEvent(started.Get());
-            status=ctx.Assign(&handle,1);
-        });
-        const auto entered=WaitForSingleObject(started.Get(),2000);
-        this_thread::sleep_for(chrono::milliseconds(10));
+        thread callback([&]{ status=ctx.Assign(&handle,1); });
+        const auto blocked=WaitForSingleObject(ctx.callbackBlocked.Get(),2000);
         lock.unlock();
         callback.join();
-        Require(entered==WAIT_OBJECT_0 && status==STATUS_SUCCESS && ctx.started.size()==1,"transient contention rejected a live monitor");
+        Require(blocked==WAIT_OBJECT_0 && status==STATUS_SUCCESS && ctx.started.size()==1,"transient contention rejected a live monitor");
     });
     test("assign_rejects_unknown_unarrived_and_removed_monitors",[=]{
         IndirectDeviceContext ctx;
@@ -349,10 +339,8 @@ int main() {
     test("departure_releases_queued_and_inline_callbacks",[=]{
         IndirectDeviceContext ctx;
         const auto handle=ctx.Seed(0,false);
-        Event entered,returned;
-        entered.Attach(CreateEventW(nullptr,TRUE,FALSE,nullptr));
-        returned.Attach(CreateEventW(nullptr,TRUE,FALSE,nullptr));
-        Require(entered.Get() && returned.Get(),"event creation failed");
+        Event returned{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
+        Require(ctx.callbackBlocked.Get() && returned.Get(),"event creation failed");
         NTSTATUS concurrent=STATUS_SUCCESS,inlineResult=STATUS_SUCCESS;
         bool completed=false,drained=false;
         ctx.onDeparture=[&](unsigned,IDDCX_MONITOR monitor){
@@ -365,17 +353,15 @@ int main() {
         // Start a callback before DestroyMonitor marks the monitor departing.
         unique_lock outer(ctx.m_monitorsMutex);
         thread callback([&]{
-            SetEvent(entered.Get());
             concurrent=ctx.Assign(handle,1);
             ctx.UnassignSwapChain(handle,1);
             SetEvent(returned.Get());
         });
-        const auto ready=WaitForSingleObject(entered.Get(),2000);
-        const auto queued=WaitForSingleObject(returned.Get(),20);
+        const auto blocked=WaitForSingleObject(ctx.callbackBlocked.Get(),2000);
         const bool destroyed=ctx.DestroyMonitor(0);
         outer.unlock();
         callback.join();
-        Require(ready==WAIT_OBJECT_0 && queued==WAIT_TIMEOUT,"callback did not wait for the live monitor");
+        Require(blocked==WAIT_OBJECT_0,"callback did not wait for the live monitor");
         Require(drained,"departure started before worker exit");
         Require(destroyed && completed,"assign waited for departure while departure waited for assign");
         Require(inlineResult==abandon && concurrent==abandon && ctx.started.empty(),"accepted a departing monitor");

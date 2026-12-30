@@ -11,7 +11,15 @@ function Extract([string]$path, [string]$start, [string]$end, [string]$output) {
     if ($first -lt 0) { throw "Missing start marker in $path" }
     $last = if ($end) { $text.IndexOf($end, $first) } else { $text.Length }
     if ($last -lt $first) { throw "Missing end marker in $path" }
-    $text.Substring($first, $last - $first) | Set-Content -Encoding utf8 (Join-Path $outputDir $output)
+    $body = $text.Substring($first, $last - $first)
+    if ($output -eq 'assign.inc') {
+        # Observe a failed timed acquisition inside LockForMonitorCallback.
+        # Leave its lock attempt and successful path unchanged.
+        $attempt = 'if \(lock\.try_lock_for\(std::chrono::milliseconds\(RetirementReapSliceMs\)\)\)\s+break;'
+        if ([regex]::Matches($body, $attempt).Count -ne 1) { throw "Missing or ambiguous callback lock checkpoint in $path" }
+        $body = $body -replace $attempt, ('$0' + "`n`t`tSetEvent(callbackBlocked.Get());")
+    }
+    $body | Set-Content -Encoding utf8 (Join-Path $outputDir $output)
 }
 
 Extract 'ZakoVDD/Device/IndirectDeviceContext.h' 'struct MonitorRegistration' 'std::map<unsigned int, MonitorCreationParams> m_MonitorCreationParams' 'registration.inc'

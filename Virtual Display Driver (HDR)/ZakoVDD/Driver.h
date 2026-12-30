@@ -70,6 +70,8 @@ namespace Microsoft
         public:
             SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, std::shared_ptr<Direct3DDevice> Device, HANDLE NewFrameEvent, unsigned int MonitorIndex);
             ~SwapChainProcessor();
+            bool CreateStopEvent();
+            bool Start();
 
             // Signals the worker and waits up to timeoutMs for it to exit. Returns
             // true once the thread has exited, meaning the worker no longer touches
@@ -110,7 +112,7 @@ namespace Microsoft
             void FinishInit();
             bool IsAdapterReady() const noexcept { return m_AdapterReady.load(std::memory_order_acquire); }
 
-            void CreateMonitor(unsigned int index, const GUID* pClientGuid = nullptr, float maxNits = 1000.0f, float minNits = 0.0001f, float maxFALL = 0.0f, float widthCm = 0.0f, float heightCm = 0.0f);
+            bool CreateMonitor(unsigned int index, const GUID* pClientGuid = nullptr, float maxNits = 1000.0f, float minNits = 0.0001f, float maxFALL = 0.0f, float widthCm = 0.0f, float heightCm = 0.0f);
             bool DestroyMonitor(unsigned int index);
 
             NTSTATUS AssignSwapChain(IDDCX_MONITOR Monitor, UINT64 generation, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
@@ -173,9 +175,7 @@ namespace Microsoft
             // also creates the D3D11 device, so its budget is tighter than Unassign's.
             static constexpr DWORD UnassignJoinTimeoutMs = 1000;
             static constexpr DWORD AssignJoinTimeoutMs = 500;
-            // Control paths run under no IddCx watchdog, but they hold m_monitorsMutex,
-            // so their wait is bounded too: a worker can only be stuck behind an IddCx
-            // callback that itself needs this lock.
+            // The control thread releases the callback lock before draining workers.
             static constexpr DWORD DestroyJoinTimeoutMs = 2000;
             // Nothing notifies when a retired worker finally exits, so a wait for its
             // retirement reaps in slices of this length instead of sleeping to its
@@ -220,16 +220,23 @@ namespace Microsoft
                 UINT64 generation;
                 bool arrived;
                 std::vector<BYTE> edid;
+                bool retryDeparture = false;
             };
+            bool PrepareMonitorLocked(unsigned int index, const MonitorCreationParams &requested, bool &reuse);
             using MonitorMap = std::map<unsigned int, MonitorRegistration>;
             std::unique_lock<std::recursive_timed_mutex> LockForMonitorCallback(UINT64 generation);
             MonitorMap::const_iterator FindActiveMonitorLocked(IDDCX_MONITOR monitor, UINT64 generation) const;
             IDDCX_MONITOR CreateAndArriveMonitorLocked(unsigned int index, IDARG_IN_MONITORCREATE& create, std::vector<BYTE> edid);
-            bool DepartMonitorLocked(unsigned int index, IDDCX_MONITOR hMonitor);
+            bool DepartMonitor(unsigned int index, IDDCX_MONITOR hMonitor);
             void CleanupDepartedMonitorLocked(unsigned int index, IDDCX_MONITOR hMonitor);
-            void StartSwapChainLocked(unsigned int monitorIndex, IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
+            bool StartSwapChainLocked(unsigned int monitorIndex, UINT64 generation, IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
 
-            // Protects monitor registrations, creation parameters, processors and cursor events.
+            bool StartProcessorLocked(IDDCX_MONITOR monitor, UINT64 generation, std::unique_ptr<SwapChainProcessor> processor);
+            // Only control paths take this mutex. Lock order: lifecycle, monitors, retirement.
+            std::recursive_mutex m_lifecycleMutex;
+            std::mutex m_reapMutex;
+            // Borrowed until detachment, guarded by m_RetirementMutex.
+            std::map<IDDCX_MONITOR, std::pair<UINT64, HANDLE>> m_workerStopEvents;
             mutable std::recursive_timed_mutex m_monitorsMutex;
             UINT64 m_NextMonitorGeneration = 0;
             // Destructions are serialized. Once detached, the worker belongs

@@ -49,7 +49,14 @@ static map<IDDCX_MONITOR,MonitorHdrSettings> s_MonitorHdrSettingsMap;
 // destructor are the production bodies.
 class SwapChainProcessor {
 public:
-    explicit SwapChainProcessor(bool gated) : m_gated(gated) {}
+    explicit SwapChainProcessor(bool gated) : m_hExitGate(CreateEventW(nullptr,TRUE,gated?FALSE:TRUE,nullptr)) {}
+    bool failEvent=false,failThread=false;
+    bool CreateStopEvent();
+    bool Start();
+    void StartTestWorker() {
+        if(!CreateStopEvent() || !Start()) throw runtime_error("failed to start test worker");
+    }
+    friend class IndirectDeviceContext;
     ~SwapChainProcessor();
     bool Stop(DWORD timeoutMs);
     unsigned hdrUpdates=0;
@@ -58,15 +65,11 @@ public:
         ++hdrUpdates;
         published={isHdr,peak,minNits,fall};
     }
-    void Start() {
-        m_hTerminateEvent.Attach(CreateEventW(nullptr,FALSE,FALSE,nullptr));
-        m_hExitGate.Attach(CreateEventW(nullptr,TRUE,m_gated?FALSE:TRUE,nullptr));
-        m_hThread.Attach(CreateThread(nullptr,0,Worker,this,0,nullptr));
-    }
     void Release() { SetEvent(m_hExitGate.Get()); }
-    bool Exited() const { return WaitForSingleObject(m_hThread.Get(),0)==WAIT_OBJECT_0; }
+    bool WaitForExit(DWORD ms) const { return WaitForSingleObject(m_hThread.Get(),ms)==WAIT_OBJECT_0; }
+    bool Exited() const { return WaitForExit(0); }
 private:
-    static DWORD WINAPI Worker(LPVOID argument) {
+    static DWORD WINAPI RunThread(LPVOID argument) {
         auto* self=static_cast<SwapChainProcessor*>(argument);
         if(WaitForSingleObject(self->m_hTerminateEvent.Get(),INFINITE)==WAIT_OBJECT_0)
             WaitForSingleObject(self->m_hExitGate.Get(),INFINITE);
@@ -75,8 +78,15 @@ private:
     Thread m_hThread;
     Event m_hTerminateEvent;
     Event m_hExitGate;
-    bool m_gated;
 };
+// Inject only the two OS allocation failures into the production Start().
+#pragma push_macro("CreateEvent")
+#undef CreateEvent
+#define CreateEvent(...) (failEvent ? nullptr : CreateEventW(__VA_ARGS__))
+#define CreateThread(...) (failThread ? nullptr : ::CreateThread(__VA_ARGS__))
+#include "start.inc"
+#undef CreateThread
+#pragma pop_macro("CreateEvent")
 #include "stop.inc"
 
 // Count ownership transfers at the WDF/IddCx boundary. No device is installed.
@@ -112,13 +122,16 @@ public:
     static constexpr DWORD DestroyJoinTimeoutMs = 60;
     static constexpr DWORD RetirementReapSliceMs = 5;
     void* m_Adapter=nullptr;
-    map<unsigned,int> m_MonitorCreationParams;
+    #include "params.inc"
+    map<unsigned,MonitorCreationParams> m_MonitorCreationParams;
     // Signalled by the test-only checkpoint in the extracted lock loop.
     Event callbackBlocked{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
     #include "registration.inc"
     function<bool(unsigned,IDDCX_MONITOR)> onDeparture;
     vector<unsigned> started;
     bool DestroyMonitor(unsigned index);
+    bool DestroyAllMonitors();
+    unique_ptr<SwapChainProcessor> nextWorker;
     void UpdateMonitorHdrMetadata(IDDCX_MONITOR monitor,UINT64 generation);
     NTSTATUS AssignSwapChain(IDDCX_MONITOR monitor,UINT64 generation,IDDCX_SWAPCHAIN,LUID,HANDLE);
     NTSTATUS Assign(IDDCX_MONITOR monitor,UINT64 generation) {
@@ -143,7 +156,7 @@ public:
         const auto monitor=reinterpret_cast<IDDCX_MONITOR>(static_cast<uintptr_t>(0x1000+index));
         m_Monitors[index]={monitor,1,true};
         auto processor=make_unique<SwapChainProcessor>(gated);
-        processor->Start();
+        processor->StartTestWorker();
         m_ProcessingThreads[monitor]=std::move(processor);
         return monitor;
     }
@@ -168,13 +181,17 @@ public:
 };
 // Exercise the actual admission, rollback and detachment code. Only the
 // boundaries that would call IddCx or start D3D processing are test hooks.
-bool IndirectDeviceContext::DepartMonitorLocked(unsigned index,IDDCX_MONITOR monitor) {
+bool IndirectDeviceContext::DepartMonitor(unsigned index,IDDCX_MONITOR monitor) {
     return onDeparture ? onDeparture(index,monitor) : true;
 }
 void IndirectDeviceContext::CleanupDepartedMonitorLocked(unsigned,IDDCX_MONITOR) {}
-void IndirectDeviceContext::StartSwapChainLocked(unsigned index,IDDCX_MONITOR,IDDCX_SWAPCHAIN,LUID,HANDLE) {
+bool IndirectDeviceContext::StartSwapChainLocked(unsigned index,UINT64 generation,IDDCX_MONITOR monitor,IDDCX_SWAPCHAIN,LUID,HANDLE) {
+    if(nextWorker && !StartProcessorLocked(monitor,generation,std::move(nextWorker))) return false;
     started.push_back(index);
+    return true;
 }
+#include "prepare.inc"
+#include "batch.inc"
 #include "arrival.inc"
 #include "destroy.inc"
 #include "assign.inc"
@@ -203,6 +220,96 @@ int main() {
         catch(const exception& ex) {++failed;cout<<"FAIL "<<name<<": "<<ex.what()<<'\n';}
     };
     constexpr auto abandon=STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+    test("worker_start_failure_leaves_swapchain_with_iddcx",[=]{
+        IndirectDeviceContext ctx;
+        IDARG_IN_MONITORCREATE req;
+        const auto h=ctx.CreateAndArriveMonitorLocked(0,req,{1});
+        const auto generation=req.context.monitorGeneration;
+        for(bool failEvent:{true,false}) {
+            ctx.nextWorker=make_unique<SwapChainProcessor>(false);
+            ctx.nextWorker->failEvent=failEvent;
+            ctx.nextWorker->failThread=!failEvent;
+            Require(ctx.Assign(h,generation)==abandon,"driver accepted a swap chain without a worker");
+            Require(ctx.m_ProcessingThreads.empty() && ctx.m_workerStopEvents.empty(),"partial worker published");
+        }
+        ctx.nextWorker=make_unique<SwapChainProcessor>(false);
+        Require(ctx.Assign(h,generation)==STATUS_SUCCESS,"retry did not start");
+        Require(ctx.DestroyMonitor(0) && ctx.m_workerStopEvents.empty(),"worker event survived detachment");
+    });
+    test("blocked_callbacks_have_a_deadline_and_only_stop_their_generation",[=]{
+        IndirectDeviceContext ctx;
+        IDARG_IN_MONITORCREATE req;
+        const auto h=ctx.CreateAndArriveMonitorLocked(0,req,{1});
+        const auto generation=req.context.monitorGeneration;
+        ctx.nextWorker=make_unique<SwapChainProcessor>(false);
+        Require(ctx.Assign(h,generation)==STATUS_SUCCESS,"worker did not start");
+        auto* worker=ctx.m_ProcessingThreads.at(h).get();
+        Event done{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
+        Require(done.Get()!=nullptr,"event creation failed");
+        unique_lock lock(ctx.m_monitorsMutex);
+        NTSTATUS status=STATUS_SUCCESS;
+        bool premature=false;
+        thread callback([&]{
+            status=ctx.Assign(h,generation);
+            ctx.UnassignSwapChain(h,generation+1);
+            premature=worker->Exited();
+            ctx.UnassignSwapChain(h,generation);
+            SetEvent(done.Get());
+        });
+        const auto result=WaitForSingleObject(done.Get(),1500);
+        lock.unlock();
+        callback.join();
+        Require(result==WAIT_OBJECT_0 && status==abandon,"callback waited indefinitely for the lock");
+        Require(!premature && worker->WaitForExit(1000),"timeout stopped the wrong worker or lost unassign");
+        Require(ctx.DestroyMonitor(0),"could not reap stopped worker");
+    });
+    test("batch_removal_does_not_block_other_monitor_callbacks",[]{
+        IndirectDeviceContext ctx;
+        IDARG_IN_MONITORCREATE requests[16]{};
+        for(unsigned i=0;i<16;++i)
+            Require(ctx.CreateAndArriveMonitorLocked(i,requests[i],{1})!=nullptr,"arrival failed");
+        Event first{CreateEventW(nullptr,TRUE,FALSE,nullptr)},finished{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
+        Require(first.Get() && finished.Get(),"event creation failed");
+        bool completed=false;
+        NTSTATUS status=STATUS_UNSUCCESSFUL;
+        ctx.onDeparture=[&](unsigned index,IDDCX_MONITOR){
+            if(index==0) {
+                SetEvent(first.Get());
+                completed=WaitForSingleObject(finished.Get(),1500)==WAIT_OBJECT_0;
+            }
+            return true;
+        };
+        thread callback([&]{
+            if(WaitForSingleObject(first.Get(),2000)==WAIT_OBJECT_0)
+                status=ctx.Assign(&requests[15],requests[15].context.monitorGeneration);
+            SetEvent(finished.Get());
+        });
+        const bool destroyed=ctx.DestroyAllMonitors();
+        callback.join();
+        Require(completed && status==STATUS_SUCCESS,"last monitor could not run while first was departing");
+        Require(destroyed && ctx.m_Monitors.empty(),"batch did not finish");
+    });
+    test("failed_departure_must_be_retried_before_reusing_a_connector",[]{
+        IndirectDeviceContext ctx;
+        IDARG_IN_MONITORCREATE req;
+        auto h=ctx.CreateAndArriveMonitorLocked(0,req,{1});
+        auto& original=ctx.m_MonitorCreationParams[0];
+        original.hasClientGuid=true;
+        original.clientGuid.Data1=1;
+        original.maxNits=600;
+        auto client=original;
+        bool reuse=false;
+        Require(ctx.PrepareMonitorLocked(0,client,reuse) && reuse,"same client was not reused");
+        int attempts=0;
+        ctx.onDeparture=[&](unsigned,IDDCX_MONITOR){++attempts;return false;};
+        Require(!ctx.DestroyAllMonitors(),"failed batch reported success");
+        Require(!ctx.PrepareMonitorLocked(0,client,reuse) && !reuse,"failed departure silently reused");
+        client.clientGuid.Data1=2;
+        Require(!ctx.PrepareMonitorLocked(0,client,reuse) && !reuse,"new client inherited former monitor");
+        Require(attempts==3 && ctx.m_Monitors.at(0).handle==h,"lost monitor before successful departure");
+        ctx.onDeparture={};
+        Require(ctx.PrepareMonitorLocked(0,client,reuse) && !reuse && ctx.m_Monitors.empty(),"retry did not free connector");
+    });
     test("hdr_callback_uses_luminance_published_before_creation_unlocks",[]{
         IndirectDeviceContext ctx;
         IDARG_IN_MONITORCREATE request;
@@ -211,7 +318,7 @@ int main() {
         Require(handle!=nullptr,"arrival failed");
         auto& worker=ctx.m_ProcessingThreads[handle];
         worker=make_unique<SwapChainProcessor>(false);
-        worker->Start();
+        worker->StartTestWorker();
         Require(ctx.callbackBlocked.Get()!=nullptr,"event creation failed");
         thread callback([&]{
             VirtualDisplayDriverEvtIddCxMonitorSetDefaultHdrMetadata(handle,nullptr);
@@ -314,7 +421,6 @@ int main() {
             completed=WaitForSingleObject(returned.Get(),2000)==WAIT_OBJECT_0;
             return true;
         };
-        // DestroyAllMonitors/RecreateMonitor hold this outer recursive lock.
         // Start a callback before DestroyMonitor marks the monitor departing.
         unique_lock outer(ctx.m_monitorsMutex);
         thread callback([&]{
@@ -464,19 +570,19 @@ int main() {
         Require(elapsed>=25 && lockWasFree,"unassign_all held m_monitorsMutex while joining");
     });
     test("stop_is_bounded_then_succeeds_after_release",[]{
-        SwapChainProcessor processor(true);processor.Start();
+        SwapChainProcessor processor(true);processor.StartTestWorker();
         Require(!processor.Stop(20),"stop succeeded while worker gated");
         Require(!processor.Exited(),"worker exited without its gate");
         processor.Release();
         Require(processor.Stop(2000) && processor.Exited(),"stop missed the released worker");
     });
     test("stop_is_idempotent_after_exit",[]{
-        SwapChainProcessor processor(false);processor.Start();
+        SwapChainProcessor processor(false);processor.StartTestWorker();
         Require(processor.Stop(2000),"first stop failed");
         Require(processor.Stop(0) && processor.Stop(0),"repeated stops after exit failed");
     });
     test("destructor_joins_gated_worker",[]{
-        auto* processor=new SwapChainProcessor(true);processor->Start();
+        auto* processor=new SwapChainProcessor(true);processor->StartTestWorker();
         thread releaser([processor]{ this_thread::sleep_for(chrono::milliseconds(30)); processor->Release(); });
         const auto start=Clock::now();delete processor;const auto elapsed=MillisSince(start);
         releaser.join();

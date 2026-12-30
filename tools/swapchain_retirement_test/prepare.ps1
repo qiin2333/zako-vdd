@@ -20,5 +20,8 @@ Extract $header 'struct MonitorRegistration' 'std::map<unsigned int, MonitorCrea
 Extract $driver 'IDDCX_MONITOR IndirectDeviceContext::CreateAndArriveMonitorLocked(' 'bool IndirectDeviceContext::DestroyMonitor(' 'arrival.inc'
 Extract $driver 'bool IndirectDeviceContext::DestroyMonitor(' 'bool IndirectDeviceContext::DepartMonitorLocked(' 'destroy.inc'
 Extract $driver 'std::unique_lock<std::recursive_timed_mutex> IndirectDeviceContext::LockForMonitorCallback(' 'void IndirectDeviceContext::StartSwapChainLocked(' 'assign.inc'
+Extract $driver 'void IndirectDeviceContext::UpdateMonitorHdrMetadata(' 'void IndirectDeviceContext::UnassignSwapChain(' 'hdr.inc'
+Extract $driver 'VirtualDisplayDriverEvtIddCxMonitorSetDefaultHdrMetadata(' '_Use_decl_annotations_' 'hdr_callback.inc'
+Extract $driver 'struct MonitorHdrSettings' '// Static map to store HDR settings' 'hdr_settings.inc'
 Extract $driver 'SwapChainProcessor::~SwapChainProcessor()' 'void SwapChainProcessor::PublishModeMetadata(' 'stop.inc'
 Extract $driver 'void IndirectDeviceContext::UnassignSwapChain(' 'bool IndirectDeviceContext::DestroyAllMonitors(' 'retirement.inc'

@@ -5379,25 +5379,28 @@ void IndirectDeviceContext::CommitModes2(const IDARG_IN_COMMITMODES2* pInArgs)
 	}
 }
 
-void IndirectDeviceContext::UpdateMonitorHdrMetadata(IDDCX_MONITOR Monitor, UINT64 generation, bool isHdr, float maxNits, float minNits, float maxFALL)
+void IndirectDeviceContext::UpdateMonitorHdrMetadata(IDDCX_MONITOR Monitor, UINT64 generation)
 {
 	auto lock = LockForMonitorCallback(generation);
 	if (!lock || FindActiveMonitorLocked(Monitor, generation) == m_Monitors.end())
 		return;
 
+	// CreateMonitor holds the monitor lock through arrival and publication
+	// of the configured luminance. Never write back a pre-arrival snapshot.
+	MonitorHdrSettings settings;
 	{
 		lock_guard<mutex> hdrLock(s_HdrSettingsMutex);
-		auto& hdrSettings = s_MonitorHdrSettingsMap[Monitor];
-		hdrSettings.isHdr = isHdr;
-		hdrSettings.maxNits = maxNits;
-		hdrSettings.minNits = minNits;
-		hdrSettings.maxFALL = maxFALL;
+		auto it = s_MonitorHdrSettingsMap.find(Monitor);
+		if (it == s_MonitorHdrSettingsMap.end())
+			return;
+		it->second.isHdr = true;
+		settings = it->second;
 	}
 
 	auto procIt = m_ProcessingThreads.find(Monitor);
 	if (procIt != m_ProcessingThreads.end() && procIt->second)
 	{
-		procIt->second->UpdateHdrMetadata(isHdr, maxNits, minNits, maxFALL);
+		procIt->second->UpdateHdrMetadata(settings.isHdr, settings.maxNits, settings.minNits, settings.maxFALL);
 	}
 }
 
@@ -6181,53 +6184,8 @@ _Use_decl_annotations_
 	if (!wrapper || !wrapper->pContext)
 		return STATUS_SUCCESS;
 	const auto context = *wrapper;
-	stringstream logStream;
-	logStream << "Setting default HDR metadata for monitor object: " << MonitorObject;
-	vddlog("d", logStream.str().c_str());
-
-	// Get the HDR luminance settings for this monitor
-	float maxNits = 1000.0f; // Default max luminance
-	float minNits = 0.0001f; // Default min luminance
-	float maxFALL = 0.0f;     // Default MaxFALL
-
-	{
-		lock_guard<mutex> lock(s_HdrSettingsMutex);
-		auto it = s_MonitorHdrSettingsMap.find(MonitorObject);
-		if (it != s_MonitorHdrSettingsMap.end())
-		{
-			maxNits = it->second.maxNits;
-			minNits = it->second.minNits;
-			maxFALL = it->second.maxFALL;
-			logStream.str("");
-			logStream << "Retrieved HDR settings - MaxNits: " << maxNits
-			          << ", MinNits: " << minNits
-			          << ", MaxFALL: " << maxFALL;
-			vddlog("d", logStream.str().c_str());
-		}
-		else
-		{
-			vddlog("d", "Using default HDR luminance settings (monitor not found in settings map)");
-		}
-	}
-
-	// Log the incoming metadata type
-	if (pInArgs)
-	{
-		logStream.str("");
-		logStream << "HDR Metadata Type: " << static_cast<int>(pInArgs->Type);
-		vddlog("d", logStream.str().c_str());
-
-		// Log current luminance settings being applied
-		logStream.str("");
-		logStream << "Applying HDR10 metadata - MaxMasteringLuminance: " << maxNits
-				  << " nits, MinMasteringLuminance: " << (minNits * 10000.0f) << " (normalized)";
-		vddlog("d", logStream.str().c_str());
-	}
-
-	context.pContext->UpdateMonitorHdrMetadata(MonitorObject, context.monitorGeneration, true, maxNits, minNits, maxFALL);
-
-	vddlog("d", "Default HDR metadata set successfully.");
-
+	UNREFERENCED_PARAMETER(pInArgs);
+	context.pContext->UpdateMonitorHdrMetadata(MonitorObject, context.monitorGeneration);
 	return STATUS_SUCCESS;
 }
 

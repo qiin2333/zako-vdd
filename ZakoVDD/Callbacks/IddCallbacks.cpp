@@ -260,24 +260,17 @@ _Use_decl_annotations_
 	NTSTATUS
 	VirtualDisplayDriverMonitorAssignSwapChain(IDDCX_MONITOR MonitorObject, const IDARG_IN_SETSWAPCHAIN *pInArgs)
 {
-	VDD_LOG_DEBUG_STREAM("Assigning swap chain:"
-	                     << "\n  hSwapChain: " << pInArgs->hSwapChain
-	                     << "\n  RenderAdapterLuid: " << pInArgs->RenderAdapterLuid.LowPart << "-" << pInArgs->RenderAdapterLuid.HighPart
-	                     << "\n  hNextSurfaceAvailable: " << pInArgs->hNextSurfaceAvailable);
-	auto *pContext = WdfObjectGet_IndirectDeviceContextWrapper(MonitorObject);
-	pContext->pContext->AssignSwapChain(MonitorObject, pInArgs->hSwapChain, pInArgs->RenderAdapterLuid, pInArgs->hNextSurfaceAvailable);
-	VDD_LOG_DEBUG("Swap chain assigned successfully.");
-	return STATUS_SUCCESS;
+	const auto context = *WdfObjectGet_IndirectDeviceContextWrapper(MonitorObject);
+	return context.pContext->AssignSwapChain(MonitorObject, context.monitorGeneration,
+		pInArgs->hSwapChain, pInArgs->RenderAdapterLuid, pInArgs->hNextSurfaceAvailable);
 }
 
 _Use_decl_annotations_
 	NTSTATUS
 	VirtualDisplayDriverMonitorUnassignSwapChain(IDDCX_MONITOR MonitorObject)
 {
-	VDD_LOG_DEBUG_STREAM("Unassigning swap chain for monitor object: " << MonitorObject);
-	auto *pContext = WdfObjectGet_IndirectDeviceContextWrapper(MonitorObject);
-	pContext->pContext->UnassignSwapChain(MonitorObject);
-	VDD_LOG_DEBUG("Swap chain unassigned successfully.");
+	const auto context = *WdfObjectGet_IndirectDeviceContextWrapper(MonitorObject);
+	context.pContext->UnassignSwapChain(MonitorObject, context.monitorGeneration);
 	return STATUS_SUCCESS;
 }
 
@@ -308,6 +301,10 @@ _Use_decl_annotations_
 		IDDCX_MONITOR MonitorObject,
 		const IDARG_IN_MONITOR_SET_DEFAULT_HDR_METADATA *pInArgs)
 {
+	const auto *wrapper = WdfObjectGet_IndirectDeviceContextWrapper(MonitorObject);
+	if (!wrapper || !wrapper->pContext)
+		return STATUS_SUCCESS;
+	const auto context = *wrapper;
 	VDD_LOG_DEBUG_STREAM("Setting default HDR metadata for monitor object: " << MonitorObject);
 
 	// Get the HDR luminance settings for this monitor
@@ -343,15 +340,11 @@ _Use_decl_annotations_
 		                     << " nits, MinMasteringLuminance: " << (minNits * 10000.0f) << " (normalized)");
 	}
 
-	auto *pContext = WdfObjectGet_IndirectDeviceContextWrapper(MonitorObject);
-	if (pContext && pContext->pContext)
-	{
-		// This callback supplies default HDR10 mastering metadata for any
-		// HDR-capable monitor. It is not an indication that the active path is
-		// currently in HDR mode; CommitModes2 and per-frame surface color space
-		// are authoritative for that state.
-		pContext->pContext->UpdateMonitorHdrLuminanceMetadata(MonitorObject, maxNits, minNits, maxFALL);
-	}
+	// This callback supplies default HDR10 mastering metadata for any
+	// HDR-capable monitor. It is not an indication that the active path is
+	// currently in HDR mode; CommitModes2 and per-frame surface color space
+	// are authoritative for that state.
+	context.pContext->UpdateMonitorHdrLuminanceMetadata(MonitorObject, context.monitorGeneration, maxNits, minNits, maxFALL);
 
 	VDD_LOG_DEBUG("Default HDR metadata set successfully.");
 

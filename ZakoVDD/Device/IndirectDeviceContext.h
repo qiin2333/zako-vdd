@@ -3,6 +3,7 @@
 #include "..\Driver.h"
 #include "..\Rendering\SwapChainProcessor.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <map>
@@ -34,18 +35,18 @@ namespace Microsoft
 			void CreateMonitor(unsigned int index, const GUID *pClientGuid = nullptr, float maxNits = 1000.0f, float minNits = 0.0001f, float maxFALL = 0.0f, float widthCm = 0.0f, float heightCm = 0.0f);
 			bool DestroyMonitor(unsigned int index);
 
-			void AssignSwapChain(IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
-			void UnassignSwapChain(IDDCX_MONITOR Monitor);
+			NTSTATUS AssignSwapChain(IDDCX_MONITOR Monitor, UINT64 generation, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
+			void UnassignSwapChain(IDDCX_MONITOR Monitor, UINT64 generation);
 			void CommitModes(const IDARG_IN_COMMITMODES *pInArgs);
 			void CommitModes2(const IDARG_IN_COMMITMODES2 *pInArgs);
-			void UpdateMonitorHdrLuminanceMetadata(IDDCX_MONITOR Monitor, float maxNits, float minNits, float maxFALL);
+			void UpdateMonitorHdrLuminanceMetadata(IDDCX_MONITOR Monitor, UINT64 generation, float maxNits, float minNits, float maxFALL);
 			NTSTATUS OpenFrameChannel(const VDD_FRAME_CHANNEL_OPEN_REQUEST& request,
 			                          HANDLE targetProcess,
 			                          VDD_FRAME_CHANNEL_OPEN_RESPONSE& response);
 
-			bool HasActiveSwapChain() const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return !m_ProcessingThreads.empty(); }
-			bool HasActiveMonitor() const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return !m_Monitors.empty(); }
-			bool HasMonitor(unsigned int index) const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return m_Monitors.count(index) > 0; }
+			bool HasActiveSwapChain() const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return !m_ProcessingThreads.empty(); }
+			bool HasActiveMonitor() const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return !m_Monitors.empty(); }
+			bool HasMonitor(unsigned int index) const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return m_Monitors.count(index) > 0; }
 			void UnassignAllSwapChains();
 			void DestroyAllMonitors();
 			MonitorRecreationResult RecreateAllMonitors();
@@ -109,9 +110,31 @@ namespace Microsoft
 
 			WDFDEVICE m_WdfDevice;
 			IDDCX_ADAPTER m_Adapter;
-			mutable std::recursive_mutex m_monitorsMutex;
-			std::map<unsigned int, IDDCX_MONITOR> m_Monitors;
-			std::map<unsigned int, GUID> m_MonitorGuids;
+			// A callback can outlive a departure and a new monitor at the same
+			// connector can reuse the WDF handle. Copy the generation from the
+			// monitor's WDF context at callback entry, before taking the lock.
+			struct MonitorRegistration
+			{
+				IDDCX_MONITOR handle;
+				UINT64 generation;
+				bool arrived;
+				std::vector<BYTE> edid;
+			};
+			using MonitorMap = std::map<unsigned int, MonitorRegistration>;
+			std::unique_lock<std::recursive_timed_mutex> LockForMonitorCallback(UINT64 generation);
+			MonitorMap::const_iterator FindActiveMonitorLocked(IDDCX_MONITOR monitor, UINT64 generation) const;
+			IDDCX_MONITOR CreateAndArriveMonitorLocked(unsigned int index, IDARG_IN_MONITORCREATE& create, std::vector<BYTE> edid);
+			bool DepartMonitorLocked(unsigned int index, IDDCX_MONITOR hMonitor);
+			void CleanupDepartedMonitorLocked(unsigned int index, IDDCX_MONITOR hMonitor);
+			void StartSwapChainLocked(unsigned int monitorIndex, IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
+
+			// Protects monitor registrations, creation parameters, processors and cursor events.
+			mutable std::recursive_timed_mutex m_monitorsMutex;
+			UINT64 m_NextMonitorGeneration = 0;
+			// Destructions are serialized. Once detached, the worker belongs
+			// to DestroyMonitor and neither callback must wait for departure.
+			std::atomic<UINT64> m_DepartingGeneration{0};
+			MonitorMap m_Monitors;
 			std::map<unsigned int, MonitorCreationParams> m_MonitorCreationParams;
 			// Mode list each live monitor was created with, i.e. the monitor
 			// description Windows parsed on arrival.

@@ -14,6 +14,10 @@ function Extract([string]$path, [string]$start, [string]$end, [string]$output) {
     $text.Substring($first, $last - $first) | Set-Content -Encoding utf8 (Join-Path $outputDir $output)
 }
 
+Extract 'ZakoVDD/Device/IndirectDeviceContext.h' 'struct MonitorRegistration' 'std::map<unsigned int, MonitorCreationParams> m_MonitorCreationParams' 'registration.inc'
+Extract 'ZakoVDD/Device/MonitorLifecycle.cpp' 'IDDCX_MONITOR IndirectDeviceContext::CreateAndArriveMonitorLocked(' 'bool IndirectDeviceContext::DestroyMonitor(' 'arrival.inc'
+Extract 'ZakoVDD/Device/MonitorLifecycle.cpp' 'bool IndirectDeviceContext::DestroyMonitor(' 'bool IndirectDeviceContext::DepartMonitorLocked(' 'destroy.inc'
+Extract 'ZakoVDD/Device/SwapChainLifecycle.cpp' 'std::unique_lock<std::recursive_timed_mutex> IndirectDeviceContext::LockForMonitorCallback(' 'void IndirectDeviceContext::StartSwapChainLocked(' 'assign.inc'
 Extract 'ZakoVDD/Device/SwapChainLifecycle.cpp' 'void IndirectDeviceContext::UnassignSwapChain(' '' 'retirement.inc'
 Extract 'ZakoVDD/Rendering/SwapChainProcessor.cpp' 'SwapChainProcessor::~SwapChainProcessor()' 'void SwapChainProcessor::PublishModeMetadata(' 'stop.inc'
 Extract 'ZakoVDD/Rendering/SwapChainProcessor.cpp' 'void SwapChainProcessor::PollCursor()' 'void SwapChainProcessor::RunCore()' 'cursor_service.inc'

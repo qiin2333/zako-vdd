@@ -7,6 +7,7 @@
 #include "..\Util\RefreshRate.h"
 #include "IndirectDeviceContext.h"
 #include "IndirectDeviceContextWrapper.h"
+#include "MonitorState.h"
 
 #include <exception>
 #include <string>
@@ -61,7 +62,7 @@ IndirectDeviceContext::~IndirectDeviceContext()
 	VDD_LOG_DEBUG("Hardware cursor event handles cleaned up in destructor");
 
 	{
-		std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+		std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
 		if (!m_Monitors.empty())
 		{
 			// An arrived IDDCX_MONITOR is owned by IddCx and must only be
@@ -73,6 +74,9 @@ IndirectDeviceContext::~IndirectDeviceContext()
 			                       << " monitor(s) remain during context destruction; "
 			                          "releasing local references without deleting IddCx objects");
 		}
+		lock_guard<mutex> hdrLock(s_HdrSettingsMutex);
+		for (const auto &entry : m_Monitors)
+			s_MonitorHdrSettingsMap.erase(entry.second.handle);
 		m_Monitors.clear();
 	}
 

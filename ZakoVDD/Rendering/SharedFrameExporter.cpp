@@ -4,7 +4,6 @@
 #include "..\Logging\Logger.h"
 
 #include <cstddef>
-#include <sddl.h>
 #include <sstream>
 
 using namespace std;
@@ -14,6 +13,7 @@ namespace Microsoft
 namespace IndirectDisp
 {
 
+static constexpr LPCWSTR FrameAcl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)";
 static constexpr UINT32 FrameChannelFlags =
 	VDD_FRAME_CHANNEL_FLAG_SEALED_BORROW |
 	VDD_FRAME_CHANNEL_FLAG_UNNAMED_HANDLES |
@@ -87,7 +87,7 @@ static bool DuplicateHandleToTarget(HANDLE targetProcess,
 	return true;
 }
 
-static void CloseFrameChannelResponseHandles(HANDLE targetProcess, VDD_FRAME_CHANNEL_OPEN_RESPONSE& response)
+void SharedFrameExporter::CloseFrameChannelResponseHandles(HANDLE targetProcess, VDD_FRAME_CHANNEL_OPEN_RESPONSE& response)
 {
 	CloseDuplicatedTargetHandle(targetProcess, reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(response.MetadataHandle)));
 	response.MetadataHandle = 0;
@@ -158,14 +158,14 @@ VDD_FRAME_CHANNEL_CAPS SharedFrameExporter::FrameChannelCaps()
 	VDD_FRAME_CHANNEL_CAPS caps = {};
 	caps.Size = sizeof(caps);
 	caps.Version = VDD_FRAME_CHANNEL_CAPS_VERSION;
-	caps.Flags = FrameChannelFlags;
+	caps.Flags = legacyNamedFrameChannel.load() ? VDD_FRAME_CHANNEL_FLAG_STRICT_DACL : FrameChannelFlags;
 	caps.MaxSharedSlots = SharedFrameSlotCount;
 	caps.MetadataSize = sizeof(SharedFrameMetadata);
 	return caps;
 }
 
 SharedFrameExporter::SharedFrameExporter(unsigned int monitorIndex, std::shared_ptr<Direct3DDevice> device)
-	: m_MonitorIndex(monitorIndex), m_Device(device)
+	: m_MonitorIndex(monitorIndex), m_Device(device), m_LegacyNamed(legacyNamedFrameChannel.load())
 {
 }
 
@@ -191,29 +191,36 @@ SharedFrameExporter::~SharedFrameExporter()
 	Teardown();
 }
 
+void SharedFrameExporter::Close()
+{
+	std::lock_guard<std::mutex> lock(m_ExportMutex);
+	Teardown();
+	m_Device.reset();
+}
+
 void SharedFrameExporter::BeginMetadataWrite()
 {
-	if (m_MetaView)
+	if (m_Channel.View())
 	{
 		if ((m_MetadataSequenceCounter & 1u) == 0)
 		{
 			++m_MetadataSequenceCounter;
 		}
-		m_MetaView->MetadataSequence = ComposeMetadataSequence(true);
+		m_Channel.View()->MetadataSequence = ComposeMetadataSequence(true);
 		MemoryBarrier();
 	}
 }
 
 void SharedFrameExporter::EndMetadataWrite()
 {
-	if (m_MetaView)
+	if (m_Channel.View())
 	{
 		MemoryBarrier();
 		if ((m_MetadataSequenceCounter & 1u) != 0)
 		{
 			++m_MetadataSequenceCounter;
 		}
-		m_MetaView->MetadataSequence = ComposeMetadataSequence(false);
+		m_Channel.View()->MetadataSequence = ComposeMetadataSequence(false);
 		MemoryBarrier();
 	}
 }
@@ -399,16 +406,16 @@ void SharedFrameExporter::PushFrame(IDXGIResource* acquired,
 
 	if (selectedSlot == SharedFrameSlotCount)
 	{
-		if (m_MetaView)
+		if (m_Channel.View())
 		{
 			MetadataWriteScope metadataWrite(*this);
 			if (sawTimeout)
 			{
-				m_MetaView->DroppedConsumerHeldFrames++;
+				m_Channel.View()->DroppedConsumerHeldFrames++;
 			}
 			else if (sawFailure)
 			{
-				m_MetaView->DroppedAcquireFailures++;
+				m_Channel.View()->DroppedAcquireFailures++;
 			}
 		}
 		return;
@@ -421,7 +428,7 @@ void SharedFrameExporter::PushFrame(IDXGIResource* acquired,
 
 	// Update metadata before releasing key 1 so the consumer sees metadata
 	// that matches the texture contents it acquires.
-	if (m_MetaView)
+	if (m_Channel.View())
 	{
 		LARGE_INTEGER qpc{};
 		QueryPerformanceCounter(&qpc);
@@ -431,30 +438,30 @@ void SharedFrameExporter::PushFrame(IDXGIResource* acquired,
 			// Publish the deferred mode/HDR state together with the first
 			// frame that made the channel ready. This also covers HDR
 			// luminance updates received while the mode was pending.
-			m_MetaView->Width = srcDesc.Width;
-			m_MetaView->Height = srcDesc.Height;
-			m_MetaView->DxgiFormat = srcDesc.Format;
-			m_MetaView->IsHdr = isHdr ? 1u : 0u;
-			m_MetaView->MaxNits = m_PendingMaxNits;
-			m_MetaView->MinNits = m_PendingMinNits;
-			m_MetaView->MaxFALL = m_PendingMaxFALL;
+			m_Channel.View()->Width = srcDesc.Width;
+			m_Channel.View()->Height = srcDesc.Height;
+			m_Channel.View()->DxgiFormat = srcDesc.Format;
+			m_Channel.View()->IsHdr = isHdr ? 1u : 0u;
+			m_Channel.View()->MaxNits = m_PendingMaxNits;
+			m_Channel.View()->MinNits = m_PendingMinNits;
+			m_Channel.View()->MaxFALL = m_PendingMaxFALL;
 		}
 		else
 		{
 			// Keep active HDR state tied to the frame's color space even if a
 			// mode commit reused the existing channel.
-			m_MetaView->IsHdr = isHdr ? 1u : 0u;
+			m_Channel.View()->IsHdr = isHdr ? 1u : 0u;
 		}
-		m_MetaView->FrameCounter++;
-		m_MetaView->LastPresentQpc = presentDisplayQpc ? presentDisplayQpc : static_cast<UINT64>(qpc.QuadPart);
-		m_MetaView->LastPublishQpc = static_cast<UINT64>(qpc.QuadPart);
-		m_MetaView->LastPresentationFrameNumber = presentationFrameNumber;
-		m_MetaView->LastDirtyRectCount = dirtyRectCount;
-		m_MetaView->SlotCount = SharedFrameSlotCount;
-		m_MetaView->SlotIndex = selectedSlot;
+		m_Channel.View()->FrameCounter++;
+		m_Channel.View()->LastPresentQpc = presentDisplayQpc ? presentDisplayQpc : static_cast<UINT64>(qpc.QuadPart);
+		m_Channel.View()->LastPublishQpc = static_cast<UINT64>(qpc.QuadPart);
+		m_Channel.View()->LastPresentationFrameNumber = presentationFrameNumber;
+		m_Channel.View()->LastDirtyRectCount = dirtyRectCount;
+		m_Channel.View()->SlotCount = SharedFrameSlotCount;
+		m_Channel.View()->SlotIndex = selectedSlot;
 		if (replacedUnreadFrame)
 		{
-			m_MetaView->ReplacedUnreadFrames++;
+			m_Channel.View()->ReplacedUnreadFrames++;
 		}
 	}
 
@@ -486,10 +493,7 @@ void SharedFrameExporter::PushFrame(IDXGIResource* acquired,
 	}
 	m_NextPublishSlot = (selectedSlot + 1) % SharedFrameSlotCount;
 
-	if (m_FrameReadyEvent)
-	{
-		SetEvent(m_FrameReadyEvent);
-	}
+	m_Channel.Notify();
 }
 
 void SharedFrameExporter::UpdateHdrLuminanceMetadata(float maxNits, float minNits, float maxFALL)
@@ -503,12 +507,12 @@ void SharedFrameExporter::UpdateHdrLuminanceMetadata(float maxNits, float minNit
 	// Default HDR10 mastering metadata is available for every HDR-capable
 	// monitor, including while the active path is SDR. It must never change
 	// channel readiness or active HDR state.
-	if (m_MetaView)
+	if (m_Channel.View())
 	{
 		MetadataWriteScope metadataWrite(*this);
-		m_MetaView->MaxNits = maxNits;
-		m_MetaView->MinNits = minNits;
-		m_MetaView->MaxFALL = maxFALL;
+		m_Channel.View()->MaxNits = maxNits;
+		m_Channel.View()->MinNits = minNits;
+		m_Channel.View()->MaxFALL = maxFALL;
 	}
 }
 
@@ -631,6 +635,8 @@ NTSTATUS SharedFrameExporter::OpenFrameChannel(const VDD_FRAME_CHANNEL_OPEN_REQU
                                                VDD_FRAME_CHANNEL_OPEN_RESPONSE& response)
 {
 	ZeroMemory(&response, sizeof(response));
+	if (m_LegacyNamed)
+		return STATUS_NOT_SUPPORTED;
 	response.Size = sizeof(response);
 	response.Version = VDD_FRAME_CHANNEL_OPEN_VERSION;
 	response.Flags = FrameChannelFlags;
@@ -647,23 +653,23 @@ NTSTATUS SharedFrameExporter::OpenFrameChannel(const VDD_FRAME_CHANNEL_OPEN_REQU
 		return STATUS_INVALID_PARAMETER;
 	}
 
+	std::lock_guard<std::mutex> lock(m_ExportMutex);
 	if (m_Device && !IsZeroLuid(request.AdapterLuidLowPart, request.AdapterLuidHighPart) &&
 	    !LuidMatches(m_Device->AdapterLuid, request.AdapterLuidLowPart, request.AdapterLuidHighPart))
 	{
 		return STATUS_NOT_SUPPORTED;
 	}
 
-	std::lock_guard<std::mutex> lock(m_ExportMutex);
 	if (!IsReadyForExpectedMode())
 	{
 		return STATUS_DEVICE_NOT_READY;
 	}
-	if (!m_MetaMapping || !m_MetaView || !m_FrameReadyEvent)
+	if (!m_Channel.Mapping() || !m_Channel.View() || !m_Channel.Ready())
 	{
 		return STATUS_DEVICE_NOT_READY;
 	}
 
-	for (const auto handle : m_SealedNtHandle)
+	for (const auto handle : m_TextureHandles)
 	{
 		if (!handle)
 		{
@@ -672,8 +678,8 @@ NTSTATUS SharedFrameExporter::OpenFrameChannel(const VDD_FRAME_CHANNEL_OPEN_REQU
 	}
 
 	NTSTATUS status = STATUS_SUCCESS;
-	if (!DuplicateHandleToTarget(targetProcess, m_MetaMapping, FILE_MAP_READ, response.MetadataHandle) ||
-	    !DuplicateHandleToTarget(targetProcess, m_FrameReadyEvent, SYNCHRONIZE, response.FrameReadyEventHandle))
+	if (!DuplicateHandleToTarget(targetProcess, m_Channel.Mapping(), FILE_MAP_READ, response.MetadataHandle) ||
+	    !DuplicateHandleToTarget(targetProcess, m_Channel.Ready(), SYNCHRONIZE, response.FrameReadyEventHandle))
 	{
 		status = STATUS_ACCESS_DENIED;
 	}
@@ -681,7 +687,7 @@ NTSTATUS SharedFrameExporter::OpenFrameChannel(const VDD_FRAME_CHANNEL_OPEN_REQU
 	for (UINT slot = 0; NT_SUCCESS(status) && slot < SharedFrameSlotCount; ++slot)
 	{
 		if (!DuplicateHandleToTarget(targetProcess,
-		                             m_SealedNtHandle[slot],
+		                             m_TextureHandles[slot],
 		                             DXGI_SHARED_RESOURCE_READ,
 		                             response.Slots[slot].TextureHandle))
 		{
@@ -721,21 +727,12 @@ bool SharedFrameExporter::EnsureSharedTexture(const D3D11_TEXTURE2D_DESC& srcDes
 	TeardownTexture();
 	BumpChannelGeneration();
 
-	const bool exportLegacyNamedChannel = legacyNamedFrameChannel.load();
-
-	// Keep a restrictive DACL on every shared object. Legacy named objects are
-	// created only when explicitly enabled for old Sunshine builds.
-	SECURITY_ATTRIBUTES sa = {};
-	PSECURITY_DESCRIPTOR sd = nullptr;
-	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-	        L"D:(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &sd, nullptr))
+	vdd::ObjectSecurity security;
+	if (!security.Init(FrameAcl))
 	{
 		VDD_LOG_ERROR("[VddExport] Failed to build SDDL for shared texture");
 		return false;
 	}
-	sa.nLength = sizeof(sa);
-	sa.lpSecurityDescriptor = sd;
-	sa.bInheritHandle = FALSE;
 
 	D3D11_TEXTURE2D_DESC desc = srcDesc;
 	desc.Usage = D3D11_USAGE_DEFAULT;
@@ -755,7 +752,6 @@ bool SharedFrameExporter::EnsureSharedTexture(const D3D11_TEXTURE2D_DESC& srcDes
 			std::stringstream ss;
 			ss << "[VddExport] CreateTexture2D failed for slot=" << slot << ": 0x" << std::hex << hr;
 			VDD_LOG_ERROR(ss.str().c_str());
-			LocalFree(sd);
 			TeardownTexture();
 			return false;
 		}
@@ -765,54 +761,31 @@ bool SharedFrameExporter::EnsureSharedTexture(const D3D11_TEXTURE2D_DESC& srcDes
 		if (FAILED(hr))
 		{
 			VDD_LOG_ERROR("[VddExport] QueryInterface IDXGIResource1 failed");
-			LocalFree(sd);
 			TeardownTexture();
 			return false;
 		}
 
-		if (exportLegacyNamedChannel)
-		{
-			HANDLE namedNtHandle = nullptr;
-			auto texName = SharedTextureName(m_MonitorIndex, slot);
-			hr = dxgiRes->CreateSharedHandle(&sa, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, texName.c_str(), &namedNtHandle);
-			if (FAILED(hr))
-			{
-				std::stringstream ss;
-				ss << "[VddExport] CreateSharedHandle(named) failed for slot=" << slot << ": 0x" << std::hex << hr;
-				VDD_LOG_ERROR(ss.str().c_str());
-				LocalFree(sd);
-				TeardownTexture();
-				return false;
-			}
-			// The NT handle MUST stay open for the named lookup to remain valid;
-			// closing it before consumers open will make OpenSharedResourceByName
-			// return E_INVALIDARG even though the texture is still alive in our process.
-			m_NamedNtHandle[slot] = namedNtHandle;
-		}
-
-		HANDLE sealedNtHandle = nullptr;
-		hr = dxgiRes->CreateSharedHandle(&sa, DXGI_SHARED_RESOURCE_READ, nullptr, &sealedNtHandle);
+		// DXGI permits a single CreateSharedHandle per resource. Legacy is
+		// an explicit alternative to sealed export for this entire session.
+		const auto name = m_LegacyNamed ? SharedTextureName(m_MonitorIndex, slot) : std::wstring{};
+		const DWORD access = DXGI_SHARED_RESOURCE_READ | (m_LegacyNamed ? DXGI_SHARED_RESOURCE_WRITE : 0);
+		hr = dxgiRes->CreateSharedHandle(security.Get(), access, m_LegacyNamed ? name.c_str() : nullptr,
+		                                 &m_TextureHandles[slot]);
 		if (FAILED(hr))
 		{
-			std::stringstream ss;
-			ss << "[VddExport] CreateSharedHandle(sealed) failed for slot=" << slot << ": 0x" << std::hex << hr;
-			VDD_LOG_ERROR(ss.str().c_str());
-			LocalFree(sd);
+			VDD_LOG_ERROR_STREAM("[VddExport] CreateSharedHandle failed for slot=" << slot << ": 0x" << std::hex << hr);
 			TeardownTexture();
 			return false;
 		}
-		m_SealedNtHandle[slot] = sealedNtHandle;
 
 		hr = m_SharedTex[slot].As(&m_KeyedMutex[slot]);
 		if (FAILED(hr) || !m_KeyedMutex[slot])
 		{
 			VDD_LOG_ERROR("[VddExport] QueryInterface IDXGIKeyedMutex failed");
-			LocalFree(sd);
 			TeardownTexture();
 			return false;
 		}
 	}
-	LocalFree(sd);
 
 	if (!EnsureEventAndMetadata(srcDesc, isHdr))
 	{
@@ -829,108 +802,58 @@ bool SharedFrameExporter::EnsureSharedTexture(const D3D11_TEXTURE2D_DESC& srcDes
 	   << " " << srcDesc.Width << "x" << srcDesc.Height
 	   << " fmt=" << srcDesc.Format
 	   << " slots=" << SharedFrameSlotCount
-	   << " legacy_named_export=" << (exportLegacyNamedChannel ? "enabled" : "disabled");
+	   << " legacy_named_export=" << (m_LegacyNamed ? "enabled" : "disabled");
 	VDD_LOG_INFO(ss.str().c_str());
 	return true;
 }
 
 bool SharedFrameExporter::EnsureEventAndMetadata(const D3D11_TEXTURE2D_DESC& srcDesc, bool isHdr)
 {
-	SECURITY_ATTRIBUTES sa = {};
-	PSECURITY_DESCRIPTOR sd = nullptr;
-	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-	        L"D:(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &sd, nullptr))
+	if (!m_Channel.View())
 	{
-		return false;
-	}
-	sa.nLength = sizeof(sa);
-	sa.lpSecurityDescriptor = sd;
-	sa.bInheritHandle = FALSE;
-
-	if (!m_FrameReadyEvent)
-	{
-		const bool exportLegacyNamedChannel = legacyNamedFrameChannel.load();
-		std::wstring evName;
-		LPCWSTR evNamePtr = nullptr;
-		if (exportLegacyNamedChannel)
+		std::wstring mapName, eventName;
+		if (m_LegacyNamed)
 		{
-			evName = L"Global\\ZakoVDD_FrameReady_" + std::to_wstring(m_MonitorIndex);
-			evNamePtr = evName.c_str();
+			const auto suffix = std::to_wstring(m_MonitorIndex);
+			mapName = L"Global\\ZakoVDD_Meta_" + suffix;
+			eventName = L"Global\\ZakoVDD_FrameReady_" + suffix;
 		}
-		m_FrameReadyEvent = CreateEventW(&sa, FALSE, FALSE, evNamePtr);
-		if (!m_FrameReadyEvent)
+		const auto result = m_Channel.Open(m_LegacyNamed ? mapName.c_str() : nullptr,
+		                                   m_LegacyNamed ? eventName.c_str() : nullptr, FrameAcl, FrameAcl);
+		if (result.failure)
 		{
-			std::stringstream ss;
-			ss << "[VddExport] CreateEventW failed: " << GetLastError();
-			VDD_LOG_ERROR(ss.str().c_str());
-			LocalFree(sd);
-			return false;
-		}
-	}
-
-	if (!m_MetaMapping)
-	{
-		const bool exportLegacyNamedChannel = legacyNamedFrameChannel.load();
-		std::wstring mapName;
-		LPCWSTR mapNamePtr = nullptr;
-		if (exportLegacyNamedChannel)
-		{
-			mapName = L"Global\\ZakoVDD_Meta_" + std::to_wstring(m_MonitorIndex);
-			mapNamePtr = mapName.c_str();
-		}
-		m_MetaMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa,
-		                                   PAGE_READWRITE, 0, sizeof(SharedFrameMetadata),
-		                                   mapNamePtr);
-		if (!m_MetaMapping)
-		{
-			std::stringstream ss;
-			ss << "[VddExport] CreateFileMappingW failed: " << GetLastError();
-			VDD_LOG_ERROR(ss.str().c_str());
-			LocalFree(sd);
-			return false;
-		}
-		m_MetaView = static_cast<SharedFrameMetadata*>(
-		    MapViewOfFile(m_MetaMapping, FILE_MAP_WRITE, 0, 0, sizeof(SharedFrameMetadata)));
-		if (!m_MetaView)
-		{
-			std::stringstream ss;
-			ss << "[VddExport] MapViewOfFile failed: " << GetLastError();
-			VDD_LOG_ERROR(ss.str().c_str());
-			CloseHandle(m_MetaMapping);
-			m_MetaMapping = nullptr;
-			LocalFree(sd);
+			VDD_LOG_ERROR_STREAM("[VddExport] " << result.failure << " failed: " << result.error);
 			return false;
 		}
 		MetadataWriteScope metadataWrite(*this);
-		ClearMetadataPayload(m_MetaView);
-		m_MetaView->Magic = 0x5A564446; // 'ZVDF'
-		m_MetaView->Version = 1;
-		m_MetaView->MetadataSize = sizeof(SharedFrameMetadata);
-		m_MetaView->SlotCount = SharedFrameSlotCount;
-		m_MetaView->SlotIndex = 0;
+		ClearMetadataPayload(m_Channel.View());
+		m_Channel.View()->Magic = 0x5A564446; // 'ZVDF'
+		m_Channel.View()->Version = 1;
+		m_Channel.View()->MetadataSize = sizeof(SharedFrameMetadata);
+		m_Channel.View()->SlotCount = SharedFrameSlotCount;
+		m_Channel.View()->SlotIndex = 0;
 		LARGE_INTEGER frequency{};
 		if (QueryPerformanceFrequency(&frequency))
 		{
-			m_MetaView->ProducerQpcFrequency = static_cast<UINT64>(frequency.QuadPart);
+			m_Channel.View()->ProducerQpcFrequency = static_cast<UINT64>(frequency.QuadPart);
 		}
 	}
-	LocalFree(sd);
 
 	MetadataWriteScope metadataWrite(*this);
-	m_MetaView->MetadataSize = sizeof(SharedFrameMetadata);
-	m_MetaView->Width = srcDesc.Width;
-	m_MetaView->Height = srcDesc.Height;
-	m_MetaView->DxgiFormat = srcDesc.Format;
-	m_MetaView->IsHdr = isHdr ? 1u : 0u;
-	m_MetaView->MaxNits = m_PendingMaxNits;
-	m_MetaView->MinNits = m_PendingMinNits;
-	m_MetaView->MaxFALL = m_PendingMaxFALL;
-	m_MetaView->SlotCount = SharedFrameSlotCount;
-	m_MetaView->SlotIndex = 0;
+	m_Channel.View()->MetadataSize = sizeof(SharedFrameMetadata);
+	m_Channel.View()->Width = srcDesc.Width;
+	m_Channel.View()->Height = srcDesc.Height;
+	m_Channel.View()->DxgiFormat = srcDesc.Format;
+	m_Channel.View()->IsHdr = isHdr ? 1u : 0u;
+	m_Channel.View()->MaxNits = m_PendingMaxNits;
+	m_Channel.View()->MinNits = m_PendingMinNits;
+	m_Channel.View()->MaxFALL = m_PendingMaxFALL;
+	m_Channel.View()->SlotCount = SharedFrameSlotCount;
+	m_Channel.View()->SlotIndex = 0;
 	if (m_Device)
 	{
-		m_MetaView->AdapterLuidLowPart = m_Device->AdapterLuid.LowPart;
-		m_MetaView->AdapterLuidHighPart = m_Device->AdapterLuid.HighPart;
+		m_Channel.View()->AdapterLuidLowPart = m_Device->AdapterLuid.LowPart;
+		m_Channel.View()->AdapterLuidHighPart = m_Device->AdapterLuid.HighPart;
 	}
 	return true;
 }
@@ -945,15 +868,7 @@ void SharedFrameExporter::TeardownTexture()
 	{
 		tex.Reset();
 	}
-	for (auto& handle : m_NamedNtHandle)
-	{
-		if (handle)
-		{
-			CloseHandle(handle);
-			handle = nullptr;
-		}
-	}
-	for (auto& handle : m_SealedNtHandle)
+	for (auto& handle : m_TextureHandles)
 	{
 		if (handle)
 		{
@@ -972,21 +887,7 @@ void SharedFrameExporter::TeardownTexture()
 void SharedFrameExporter::Teardown()
 {
 	TeardownTexture();
-	if (m_MetaView)
-	{
-		UnmapViewOfFile(m_MetaView);
-		m_MetaView = nullptr;
-	}
-	if (m_MetaMapping)
-	{
-		CloseHandle(m_MetaMapping);
-		m_MetaMapping = nullptr;
-	}
-	if (m_FrameReadyEvent)
-	{
-		CloseHandle(m_FrameReadyEvent);
-		m_FrameReadyEvent = nullptr;
-	}
+	m_Channel.Reset();
 }
 
 }

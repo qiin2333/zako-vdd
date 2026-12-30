@@ -164,9 +164,21 @@ if ($env:GITHUB_REF -match '^refs/tags/v0\.15\.') {
         throw 'Failed to fetch origin/win10 for release-lineage validation.'
     }
 
-    & git -C $repoRoot merge-base --is-ancestor $env:GITHUB_SHA origin/win10
-    if ($LASTEXITCODE -ne 0) {
-        throw "Win10 release tag $env:GITHUB_REF_NAME must point to a commit contained in origin/win10."
+    if ($env:GITHUB_REF -eq 'refs/tags/v0.15.12-rc.2') {
+        # This RC is built from the pinned Win10 branch with only packaging changes.
+        $source = '65786a1d2e83750ec1e4a3b353b33b1dc310dd50'
+        $parent = & git -C $repoRoot rev-parse "$($env:GITHUB_SHA)^"
+        if ($LASTEXITCODE -ne 0 -or $parent -ne $source) { throw 'Unexpected RC parent.' }
+        & git -C $repoRoot merge-base --is-ancestor origin/win10 $source
+        if ($LASTEXITCODE -ne 0) { throw 'The RC source must be based on win10.' }
+        & git -C $repoRoot diff --quiet $source $env:GITHUB_SHA -- . ':(exclude).github'
+        if ($LASTEXITCODE -ne 0) { throw 'Driver sources differ from the pinned RC.' }
+    }
+    else {
+        & git -C $repoRoot merge-base --is-ancestor $env:GITHUB_SHA origin/win10
+        if ($LASTEXITCODE -ne 0) {
+            throw "Win10 release tag $env:GITHUB_REF_NAME must point to a commit contained in origin/win10."
+        }
     }
 }
 

@@ -258,7 +258,7 @@ jobs:
   release:
     name: Create Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.ref == 'refs/tags/v0.15.12-rc.2'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -272,21 +272,21 @@ jobs:
       - name: Package release zip
         run: |
           cd driver-x64
-          zip -j ../zakovdd.zip ZakoVDD.dll ZakoVDD.inf zakovdd.cat vdd_settings.xml ZakoVDD.cer
+          zip -j -MM ../zakovdd.zip ZakoVDD.dll ZakoVDD.inf zakovdd.cat vdd_settings.xml ZakoVDD.cer
           cd ..
           ls -la zakovdd.zip
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
         with:
           files: zakovdd.zip
-          generate_release_notes: true
+          prerelease: true
+          make_latest: false
+          fail_on_unmatched_files: true
+          name: v0.15.12-rc.2 (Windows 10 x64)
+          body: |
+            Windows 10 x64 预发布驱动，源码为 65786a1，DriverVer 为 15.0.15.12。
 
-      - name: Notify Sunshine to update VDD version
-        continue-on-error: true
-        uses: peter-evans/repository-dispatch@v3
-        with:
-          token: ${{ secrets.SUNSHINE_DISPATCH_TOKEN }}
-          repository: qiin2333/foundation-sunshine
-          event-type: driver-release
-          client-payload: '{"component": "vdd-win10", "version": "${{ github.ref_name }}"}'
+            将 D3D 初始化移至交换链工作线程，区分帧循环停止和线程退出，修复命名帧通道创建失败后的资源回滚。保留 Win10 的单纹理协议。
+
+            仅供手动测试。与 RC1 的数字版本相同，升级后请核对驱动文件。

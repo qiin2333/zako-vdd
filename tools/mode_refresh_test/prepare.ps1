@@ -14,7 +14,7 @@ function Extract([string]$path, [string]$start, [string]$end, [string]$output) {
 }
 
 Extract 'ZakoVDD/Device/IndirectDeviceContext.h' 'struct MonitorRegistration' 'std::map<unsigned int, MonitorCreationParams> m_MonitorCreationParams' 'registration.inc'
-Extract 'ZakoVDD/Device/MonitorLifecycle.cpp' 'void IndirectDeviceContext::CreateMonitor(' '' 'lifecycle.inc'
+Extract 'ZakoVDD/Device/MonitorLifecycle.cpp' 'bool IndirectDeviceContext::CreateMonitor(' '' 'lifecycle.inc'
 Extract 'ZakoVDD/Control/CommandHandlers.cpp' 'void HandleRefreshModesCommand(' 'void HandleUnknownCommand(' 'commands.inc'
 Extract 'ZakoVDD/Device/IndirectDeviceContext.h' 'struct MonitorCreationParams' "`n`t`t`tbool RecreateMonitor(" 'creation_params.inc'
 Extract 'ZakoVDD/Util/RefreshRate.cpp' '#include <cmath>' '' 'refresh.inc'

@@ -24,6 +24,8 @@ namespace Microsoft
 			SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, std::shared_ptr<Direct3DDevice> Device, HANDLE NewFrameEvent,
 			                    unsigned int MonitorIndex, IDDCX_MONITOR Monitor, HANDLE hMouseEvent);
 			~SwapChainProcessor();
+			bool CreateStopEvent();
+			bool Start();
 
 			// Signals the worker and waits up to timeoutMs for it to exit. Returns
 			// true once the thread has exited, meaning the worker no longer touches

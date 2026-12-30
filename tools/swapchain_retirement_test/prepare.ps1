@@ -22,10 +22,14 @@ function Extract([string]$path, [string]$start, [string]$end, [string]$output) {
     $body | Set-Content -Encoding utf8 (Join-Path $outputDir $output)
 }
 
+Extract 'ZakoVDD/Device/IndirectDeviceContext.h' 'struct MonitorCreationParams' "`n`t`t`tbool RecreateMonitor(" 'params.inc'
+Extract 'ZakoVDD/Device/MonitorLifecycle.cpp' 'bool IndirectDeviceContext::PrepareMonitorLocked(' 'IDDCX_MONITOR IndirectDeviceContext::CreateAndArriveMonitorLocked(' 'prepare.inc'
+Extract 'ZakoVDD/Device/MonitorLifecycle.cpp' 'bool IndirectDeviceContext::DestroyAllMonitors(' 'IndirectDeviceContext::MonitorRecreationResult IndirectDeviceContext::RecreateAllMonitors(' 'batch.inc'
+Extract 'ZakoVDD/Rendering/SwapChainProcessor.cpp' 'bool SwapChainProcessor::CreateStopEvent()' 'SwapChainProcessor::~SwapChainProcessor()' 'start.inc'
 Extract 'ZakoVDD/Device/IndirectDeviceContext.h' 'struct MonitorRegistration' 'std::map<unsigned int, MonitorCreationParams> m_MonitorCreationParams' 'registration.inc'
 Extract 'ZakoVDD/Device/MonitorLifecycle.cpp' 'IDDCX_MONITOR IndirectDeviceContext::CreateAndArriveMonitorLocked(' 'bool IndirectDeviceContext::DestroyMonitor(' 'arrival.inc'
-Extract 'ZakoVDD/Device/MonitorLifecycle.cpp' 'bool IndirectDeviceContext::DestroyMonitor(' 'bool IndirectDeviceContext::DepartMonitorLocked(' 'destroy.inc'
-Extract 'ZakoVDD/Device/SwapChainLifecycle.cpp' 'std::unique_lock<std::recursive_timed_mutex> IndirectDeviceContext::LockForMonitorCallback(' 'void IndirectDeviceContext::StartSwapChainLocked(' 'assign.inc'
+Extract 'ZakoVDD/Device/MonitorLifecycle.cpp' 'bool IndirectDeviceContext::DestroyMonitor(' 'bool IndirectDeviceContext::DepartMonitor(' 'destroy.inc'
+Extract 'ZakoVDD/Device/SwapChainLifecycle.cpp' 'std::unique_lock<std::recursive_timed_mutex> IndirectDeviceContext::LockForMonitorCallback(' 'bool IndirectDeviceContext::StartSwapChainLocked(' 'assign.inc'
 Extract 'ZakoVDD/Device/SwapChainLifecycle.cpp' 'void IndirectDeviceContext::UpdateMonitorHdrLuminanceMetadata(' 'NTSTATUS IndirectDeviceContext::OpenFrameChannel(' 'hdr.inc'
 Extract 'ZakoVDD/Callbacks/IddCallbacks.cpp' 'VirtualDisplayDriverEvtIddCxMonitorSetDefaultHdrMetadata(' '_Use_decl_annotations_' 'hdr_callback.inc'
 Extract 'ZakoVDD/Device/MonitorState.h' 'struct MonitorHdrSettings' 'extern std::map<IDDCX_MONITOR' 'hdr_settings.inc'

@@ -120,6 +120,7 @@ public:
 #include "creation_params.inc"
     struct MonitorRecreationResult { size_t expected=0,recreated=0; };
     struct Worker {};
+    using SwapChainProcessor=Worker;
     void* m_Adapter=nullptr;
 #include "registration.inc"
     bool ReleaseCursorEventLocked(IDDCX_MONITOR,bool retired) {return retired;}
@@ -149,9 +150,9 @@ public:
     bool UpdateTargetModesWithinDescription(unsigned index, const Modes& modes);
     bool RecreateMonitor(unsigned index);
     bool DestroyMonitor(unsigned index);
-    void DestroyAllMonitors();
+    bool DestroyAllMonitors();
     MonitorRecreationResult RecreateAllMonitors();
-    void CreateMonitor(unsigned index,const GUID* guid=nullptr,float maxNits=1000,float minNits=0.0001f,float maxFALL=0,float widthCm=0,float heightCm=0);
+    bool CreateMonitor(unsigned index,const GUID* guid=nullptr,float maxNits=1000,float minNits=0.0001f,float maxFALL=0,float widthCm=0,float heightCm=0);
     void Seed(unsigned index,const Modes& modes) {
         auto handle = reinterpret_cast<IDDCX_MONITOR>(++nextHandle);
         m_Monitors[index]={handle,++m_NextMonitorGeneration,true};
@@ -208,6 +209,25 @@ int main() {
         Require(ctx.DestroyMonitor(0) && ctx.m_Monitors.at(1).edid.data()==second,"departure invalidated another description");
         ctx.DestroyAllMonitors();
         Require(ctx.m_Monitors.empty() && s_MonitorHdrSettingsMap.empty(),"monitor state survived teardown");
+    });
+    test("client_replacement_after_failed_departure",[]{
+        IndirectDeviceContext ctx;
+        GUID a{},b{};
+        a.Data1=1; b.Data1=2;
+        Require(ctx.CreateMonitor(0,&a,600),"initial arrival failed");
+        const auto old=ctx.m_Monitors.at(0).handle;
+        failDestroy.insert(0);
+        Require(!ctx.DestroyAllMonitors(),"failed departure reported success");
+        Require(!ctx.CreateMonitor(0,&b,1500),"silently reused old client");
+        Require(ctx.m_Monitors.at(0).handle==old && s_MonitorHdrSettingsMap.at(old).maxNits==600,"failed replacement mutated old state");
+        failDestroy.clear();
+        Require(ctx.CreateMonitor(0,&b,1500),"new client could not replace retained monitor");
+        const auto current=ctx.m_Monitors.at(0).handle;
+        Require(current!=old && ctx.m_MonitorCreationParams.at(0).clientGuid.Data1==2,"wrong identity");
+        Require(!s_MonitorHdrSettingsMap.count(old) && s_MonitorHdrSettingsMap.at(current).maxNits==1500,"wrong luminance");
+        Require(ctx.CreateMonitor(0,&b,800) && ctx.m_Monitors.at(0).handle!=current,"changed brightness reused old description");
+        const auto updated=ctx.m_Monitors.at(0).handle;
+        Require(ctx.CreateMonitor(0,&a,800) && ctx.m_Monitors.at(0).handle!=updated,"changed GUID reused old description");
     });
     test("reuse_remove_reorder_restore",[]{
         IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);auto before=ctx.m_Monitors.at(0).handle;

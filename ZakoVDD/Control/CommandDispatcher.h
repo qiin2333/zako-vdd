@@ -3,4 +3,4 @@
 #include <wchar.h>
 
 void ReloadDriver();
-void DispatchVddCommandBuffer(wchar_t *buffer);
+bool DispatchVddCommandBuffer(wchar_t *buffer);

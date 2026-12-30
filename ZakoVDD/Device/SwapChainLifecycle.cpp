@@ -19,7 +19,8 @@ std::unique_lock<std::recursive_timed_mutex> IndirectDeviceContext::LockForMonit
 	// between short waits so IddCx can finish that same monitor's departure.
 	// Contention with ordinary work or another monitor is not a rejection.
 	std::unique_lock<std::recursive_timed_mutex> lock(m_monitorsMutex, std::defer_lock);
-	while (m_DepartingGeneration.load() != generation)
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(AssignJoinTimeoutMs);
+	while (m_DepartingGeneration.load() != generation && std::chrono::steady_clock::now() < deadline)
 	{
 		if (lock.try_lock_for(std::chrono::milliseconds(RetirementReapSliceMs)))
 			break;
@@ -47,11 +48,44 @@ NTSTATUS IndirectDeviceContext::AssignSwapChain(IDDCX_MONITOR Monitor, UINT64 ge
 	if (monitor == m_Monitors.end())
 		return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
 
-	StartSwapChainLocked(monitor->first, Monitor, SwapChain, RenderAdapter, NewFrameEvent);
-	return STATUS_SUCCESS;
+	return StartSwapChainLocked(monitor->first, generation, Monitor, SwapChain, RenderAdapter, NewFrameEvent)
+		? STATUS_SUCCESS : STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
 }
 
-void IndirectDeviceContext::StartSwapChainLocked(unsigned int monitorIndex, IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent)
+bool IndirectDeviceContext::StartProcessorLocked(IDDCX_MONITOR monitor, UINT64 generation, std::unique_ptr<SwapChainProcessor> processor)
+{
+	// Prepare the stop event and both entries before launching the worker.
+	// Unassign can signal the event even if CreateThread is still in progress.
+	if (!processor->CreateStopEvent())
+		return false;
+	try
+	{
+		auto slot = m_ProcessingThreads.emplace(monitor, std::move(processor));
+		if (!slot.second)
+			return false;
+		{
+			std::lock_guard<std::mutex> lock(m_RetirementMutex);
+			m_workerStopEvents[monitor] = {generation, slot.first->second->m_hTerminateEvent.Get()};
+		}
+		if (slot.first->second->Start())
+			return true;
+	}
+	catch (...)
+	{
+		VDD_LOG_ERROR("Exception during swap-chain worker startup");
+	}
+
+	// No worker took ownership. Returning ABANDON_SWAPCHAIN leaves the
+	// swap chain with IddCx. Remove the borrowed event before closing it.
+	{
+		std::lock_guard<std::mutex> lock(m_RetirementMutex);
+		m_workerStopEvents.erase(monitor);
+	}
+	m_ProcessingThreads.erase(monitor);
+	return false;
+}
+
+bool IndirectDeviceContext::StartSwapChainLocked(unsigned int monitorIndex, UINT64 generation, IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent)
 {
 	// The previous processor is stopped with a bound, see the join timeouts in
 	// IndirectDeviceContext.h. One that is still busy stays in the retirement
@@ -64,9 +98,8 @@ void IndirectDeviceContext::StartSwapChainLocked(unsigned int monitorIndex, IDDC
 	HRESULT hr = Device->Init();
 	if (FAILED(hr))
 	{
-		VDD_LOG_ERROR_STREAM("Failed to initialize Direct3DDevice. HRESULT: " << hr << ". Deleting existing swap-chain.");
-		WdfObjectDelete(SwapChain);
-		return;
+		VDD_LOG_ERROR_STREAM("Failed to initialize Direct3DDevice. HRESULT: " << hr << ". Abandoning swap-chain.");
+		return false;
 	}
 
 	VDD_LOG_DEBUG("Creating a new swap-chain processing thread.");
@@ -141,8 +174,9 @@ void IndirectDeviceContext::StartSwapChainLocked(unsigned int monitorIndex, IDDC
 		VDD_LOG_DEBUG("Hardware cursor is disabled or its event is still in use, Skipped creation.");
 	}
 
-	m_ProcessingThreads[Monitor] = unique_ptr<SwapChainProcessor>(
-	    new SwapChainProcessor(SwapChain, Device, NewFrameEvent, monitorIndex, Monitor, hMouseEventForProcessor));
+	auto processor = std::make_unique<SwapChainProcessor>(SwapChain, Device, NewFrameEvent, monitorIndex, Monitor, hMouseEventForProcessor);
+	if (!StartProcessorLocked(Monitor, generation, std::move(processor)))
+		return false;
 
 	auto procIt = m_ProcessingThreads.find(Monitor);
 	if (procIt != m_ProcessingThreads.end() && procIt->second)
@@ -166,7 +200,7 @@ void IndirectDeviceContext::StartSwapChainLocked(unsigned int monitorIndex, IDDC
 			                                           hdrIt->second.maxFALL);
 		}
 	}
-
+	return true;
 }
 
 void IndirectDeviceContext::CommitModes(const IDARG_IN_COMMITMODES *pInArgs)
@@ -310,7 +344,17 @@ void IndirectDeviceContext::UnassignSwapChain(IDDCX_MONITOR Monitor, UINT64 gene
 	std::unique_ptr<SwapChainProcessor> processingThread;
 	{
 		auto lock = LockForMonitorCallback(generation);
-		if (!lock || FindActiveMonitorLocked(Monitor, generation) == m_Monitors.end())
+		if (!lock)
+		{
+			// Do not strand an active worker when another callback holds the
+			// monitor lock. Detachment removes the borrowed event under this lock.
+			std::lock_guard<std::mutex> retirementLock(m_RetirementMutex);
+			auto signal = m_workerStopEvents.find(Monitor);
+			if (signal != m_workerStopEvents.end() && signal->second.first == generation)
+				SetEvent(signal->second.second);
+			return;
+		}
+		if (FindActiveMonitorLocked(Monitor, generation) == m_Monitors.end())
 			return;
 		VDD_LOG_INFO("Unassigning Swapchain. Processing will be stopped.");
 		processingThread = DetachProcessorLocked(Monitor);
@@ -369,6 +413,7 @@ std::unique_ptr<SwapChainProcessor> IndirectDeviceContext::DetachProcessorLocked
 	if (processor)
 	{
 		std::lock_guard<std::mutex> retirementLock(m_RetirementMutex);
+		m_workerStopEvents.erase(Monitor);
 		++m_RetiringProcessors[Monitor];
 	}
 	return processor;
@@ -436,6 +481,13 @@ bool IndirectDeviceContext::WaitForProcessorRetirement(IDDCX_MONITOR Monitor, DW
 
 void IndirectDeviceContext::ReapRetiredProcessors(DWORD timeoutMs)
 {
+	// A scan temporarily removes entries and joins outside m_RetirementMutex.
+	// The control thread and callbacks can reap concurrently after detachment.
+	std::unique_lock<std::mutex> scan(m_reapMutex, std::defer_lock);
+	if (timeoutMs == INFINITE)
+		scan.lock();
+	else if (!scan.try_lock())
+		return;
 	const bool unbounded = timeoutMs == INFINITE;
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
 	for (;;)
@@ -443,12 +495,14 @@ void IndirectDeviceContext::ReapRetiredProcessors(DWORD timeoutMs)
 		// Non-blocking pass over every entry, so a busy worker for one monitor
 		// cannot hold back workers of other monitors that have already exited.
 		bool reaped = false;
-		for (size_t index = 0; index < m_RetiredProcessors.size();)
+		for (size_t index = 0;;)
 		{
 			IDDCX_MONITOR monitor = nullptr;
 			std::unique_ptr<SwapChainProcessor> processor;
 			{
 				std::lock_guard<std::mutex> retirementLock(m_RetirementMutex);
+				if (index >= m_RetiredProcessors.size())
+					break;
 				monitor = m_RetiredProcessors[index].first;
 				processor = std::move(m_RetiredProcessors[index].second);
 				m_RetiredProcessors.erase(m_RetiredProcessors.begin() + index);

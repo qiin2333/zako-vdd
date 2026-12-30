@@ -22,13 +22,25 @@ using namespace Microsoft::IndirectDisp;
 
 void CreateTargetMode2(IDDCX_TARGET_MODE2 &Mode, UINT Width, UINT Height, UINT VSyncNum, UINT VSyncDen);
 
-void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClientGuid, float maxNits, float minNits, float maxFALL, float widthCm, float heightCm)
+bool IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClientGuid, float maxNits, float minNits, float maxFALL, float widthCm, float heightCm)
 {
-	std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
 	if (VddEdid::UseDefaultLuminanceIfInvalid(maxNits, minNits, maxFALL))
 	{
 		VDD_LOG_WARNING("Invalid monitor luminance parameters; using defaults (max=1000, min=0.0001, MaxFALL=1000 nits)");
 	}
+
+	const MonitorCreationParams requested = {
+		pClientGuid != nullptr, pClientGuid ? *pClientGuid : GUID{},
+		maxNits, minNits, maxFALL, widthCm, heightCm};
+	bool reuse;
+	if (!PrepareMonitorLocked(index, requested, reuse))
+	{
+		VDD_LOG_ERROR_STREAM("Cannot replace monitor " << index << ": previous monitor is still present");
+		return false;
+	}
+	if (reuse)
+		return true;
 
 	wstring logMessage = L"Creating Monitor: " + to_wstring(index + 1);
 	string narrowLogMessage = WStringToString(logMessage);
@@ -86,7 +98,7 @@ void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClien
 	if (edid.size() < 128 || edid.size() > UINT_MAX)
 	{
 		VDD_LOG_ERROR("Invalid monitor EDID size");
-		return;
+		return false;
 	}
 	if (pClientGuid)
 		ModifyEdidSerialNumber(edid, *pClientGuid);
@@ -120,18 +132,12 @@ void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClien
 	MonitorCreate.ObjectAttributes = &Attr;
 	MonitorCreate.pMonitorInfo = &MonitorInfo;
 
+	std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
 	const auto newMonitor = CreateAndArriveMonitorLocked(index, MonitorCreate, std::move(edid));
 	if (!newMonitor)
-		return;
+		return false;
 
-	m_MonitorCreationParams[index] = {
-		pClientGuid != nullptr,
-		pClientGuid != nullptr ? *pClientGuid : GUID{},
-		maxNits,
-		minNits,
-		maxFALL,
-		widthCm,
-		heightCm};
+	m_MonitorCreationParams[index] = requested;
 	m_MonitorDescriptionModes[index] = descriptionModes;
 	m_PendingMonitorModeRecreation.erase(index);
 
@@ -145,6 +151,31 @@ void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClien
 	}
 
 	VDD_LOG_DEBUG("Monitor arrival successfully reported.");
+	return true;
+}
+
+// Called with the lifecycle mutex held. A connector number alone does not
+// identify a client. A failed departure may also have stopped its worker.
+bool IndirectDeviceContext::PrepareMonitorLocked(unsigned int index, const MonitorCreationParams &requested, bool &reuse)
+{
+	reuse = false;
+	const auto monitor = m_Monitors.find(index);
+	if (monitor == m_Monitors.end())
+		return true;
+	if (!monitor->second.arrived)
+		return false;
+
+	const auto previous = m_MonitorCreationParams.find(index);
+	if (!monitor->second.retryDeparture && previous != m_MonitorCreationParams.end())
+	{
+		const auto &current = previous->second;
+		reuse = current.hasClientGuid == requested.hasClientGuid &&
+		        (!requested.hasClientGuid || IsEqualGUID(current.clientGuid, requested.clientGuid)) &&
+		        current.maxNits == requested.maxNits && current.minNits == requested.minNits &&
+		        current.maxFALL == requested.maxFALL && current.widthCm == requested.widthCm &&
+		        current.heightCm == requested.heightCm;
+	}
+	return reuse || DestroyMonitor(index);
 }
 
 IDDCX_MONITOR IndirectDeviceContext::CreateAndArriveMonitorLocked(unsigned int index, IDARG_IN_MONITORCREATE &create, std::vector<BYTE> edid)
@@ -203,7 +234,8 @@ IDDCX_MONITOR IndirectDeviceContext::CreateAndArriveMonitorLocked(unsigned int i
 
 bool IndirectDeviceContext::DestroyMonitor(unsigned int index)
 {
-	std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
+	std::unique_lock<std::recursive_timed_mutex> lock(m_monitorsMutex);
 
 	auto monIt = m_Monitors.find(index);
 	if (monIt == m_Monitors.end())
@@ -224,24 +256,26 @@ bool IndirectDeviceContext::DestroyMonitor(unsigned int index)
 	bool departed = false;
 	try
 	{
-		// Drain earlier retirements before taking over the active worker.
-		// Only then is it safe for Unassign to return without detaching it.
-		if (WaitForProcessorRetirement(hMonitor, DestroyJoinTimeoutMs))
-		{
-			auto worker = DetachProcessorLocked(hMonitor);
-			m_DepartingGeneration.store(registration.generation);
-			if (RetireProcessor(std::move(worker), hMonitor, DestroyJoinTimeoutMs))
-				departed = DepartMonitorLocked(index, hMonitor);
-		}
+		// Detach while callbacks are excluded. The lifecycle mutex pins this
+		// registration, but callbacks on other monitors can now proceed.
+		auto worker = DetachProcessorLocked(hMonitor);
+		m_DepartingGeneration.store(registration.generation);
+		lock.unlock();
+		if (RetireProcessor(std::move(worker), hMonitor, DestroyJoinTimeoutMs) &&
+		    WaitForProcessorRetirement(hMonitor, DestroyJoinTimeoutMs))
+			departed = DepartMonitor(index, hMonitor);
 	}
 	catch (...)
 	{
 		VDD_LOG_ERROR("Exception while stopping a monitor");
 	}
+	if (!lock.owns_lock())
+		lock.lock();
 	m_DepartingGeneration.store(0);
 	if (!departed)
 	{
 		registration.arrived = true;
+		registration.retryDeparture = true;
 		VDD_LOG_WARNING_STREAM("Monitor " << index << " departure incomplete; retaining monitor for a later retry");
 		return false;
 	}
@@ -252,7 +286,7 @@ bool IndirectDeviceContext::DestroyMonitor(unsigned int index)
 	return true;
 }
 
-bool IndirectDeviceContext::DepartMonitorLocked(unsigned int index, IDDCX_MONITOR hMonitor)
+bool IndirectDeviceContext::DepartMonitor(unsigned int index, IDDCX_MONITOR hMonitor)
 {
 	constexpr int maxRetries = 3;
 	for (int attempt = 1; attempt <= maxRetries; ++attempt)
@@ -292,11 +326,12 @@ void IndirectDeviceContext::CleanupDepartedMonitorLocked(unsigned int index, IDD
 	VDD_LOG_INFO_STREAM("Monitor departed successfully (Index: " << index << ")");
 }
 
-void IndirectDeviceContext::DestroyAllMonitors()
+bool IndirectDeviceContext::DestroyAllMonitors()
 {
-	std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
 
 	VDD_LOG_INFO("Destroying all monitors.");
+	bool allDestroyed = true;
 	vector<unsigned int> indices;
 	for (const auto &pair : m_Monitors)
 	{
@@ -312,17 +347,19 @@ void IndirectDeviceContext::DestroyAllMonitors()
 	}
 	for (unsigned int idx : indices)
 	{
-		DestroyMonitor(idx);
+		if (!DestroyMonitor(idx))
+			allDestroyed = false;
 		if (!m_Monitors.empty())
 		{
 			Sleep(50);
 		}
 	}
+	return allDestroyed;
 }
 
 IndirectDeviceContext::MonitorRecreationResult IndirectDeviceContext::RecreateAllMonitors()
 {
-	std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
 
 	vector<unsigned int> monitorIndices;
 	monitorIndices.reserve(m_MonitorCreationParams.size());
@@ -347,7 +384,7 @@ IndirectDeviceContext::MonitorRecreationResult IndirectDeviceContext::RecreateAl
 
 bool IndirectDeviceContext::RecreateMonitor(unsigned int index)
 {
-	std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
 
 	auto paramsIt = m_MonitorCreationParams.find(index);
 	if (paramsIt == m_MonitorCreationParams.end())
@@ -391,7 +428,7 @@ bool IndirectDeviceContext::RecreateMonitor(unsigned int index)
 
 bool IndirectDeviceContext::UpdateTargetModesWithinDescription(unsigned int index, const vector<tuple<int, int, int, int>> &modes)
 {
-	std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
 
 	if (!IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorUpdateModes2))
 	{
@@ -466,7 +503,7 @@ int IndirectDeviceContext::RefreshMonitorModes(bool refreshMonitorDescription, b
 	}
 
 	int refreshed = 0;
-	std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
 	if (refreshMonitorDescription || !m_PendingMonitorModeRecreation.empty())
 	{
 		vector<unsigned int> monitorIndices;

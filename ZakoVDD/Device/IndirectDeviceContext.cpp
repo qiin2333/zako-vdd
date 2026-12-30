@@ -33,6 +33,10 @@ IndirectDeviceContext::~IndirectDeviceContext()
 		// Processors kept by a bounded stop earlier are joined here; nothing
 		// else runs at this point.
 		ReapRetiredProcessors(INFINITE);
+		{
+			std::lock_guard<std::mutex> retirementLock(m_RetirementMutex);
+			m_workerStopEvents.clear();
+		}
 
 		for (auto &pair : m_ProcessingThreads)
 		{

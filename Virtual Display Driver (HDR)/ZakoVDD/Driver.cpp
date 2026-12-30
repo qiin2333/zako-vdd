@@ -22,6 +22,7 @@ Environment:
 #include <tuple>
 #include <vector>
 #include <AdapterOption.h>
+#include <SharedMetadataChannel.h>
 #include <vdd_control_ioctl.h>
 #include <xmllite.h>
 #include <shlwapi.h>
@@ -3409,7 +3410,15 @@ public:
 
     ~SharedFrameExporter()
     {
-        Teardown();
+        TeardownTexture();
+    }
+
+    void Close()
+    {
+        std::lock_guard<std::mutex> lock(m_ExportMutex);
+        TeardownTexture();
+        m_Channel.Reset();
+        m_Device.reset();
     }
 
     // Push one acquired surface to the consumer. Best-effort. Never throws.
@@ -3443,8 +3452,10 @@ public:
         {
             return;
         }
-        if (FAILED(hr))
+        // WAIT_ABANDONED is positive too. Only S_OK grants ownership.
+        if (hr != S_OK)
         {
+            TeardownTexture();
             return;
         }
 
@@ -3453,21 +3464,22 @@ public:
         ctx->CopyResource(m_SharedTex.Get(), srcTex.Get());
         ctx->Flush();
 
-        m_KeyedMutex->ReleaseSync(1);
+        if (FAILED(m_KeyedMutex->ReleaseSync(1)))
+        {
+            TeardownTexture();
+            return;
+        }
 
         // Update metadata block (frame counter / present timestamp).
-        if (m_MetaView)
+        if (m_Channel.View())
         {
             LARGE_INTEGER qpc{};
             QueryPerformanceCounter(&qpc);
-            m_MetaView->FrameCounter++;
-            m_MetaView->LastPresentQpc = static_cast<UINT64>(qpc.QuadPart);
+            m_Channel.View()->FrameCounter++;
+            m_Channel.View()->LastPresentQpc = static_cast<UINT64>(qpc.QuadPart);
         }
 
-        if (m_FrameReadyEvent)
-        {
-            SetEvent(m_FrameReadyEvent);
-        }
+        m_Channel.Notify();
     }
 
     void UpdateHdrMetadata(bool isHdr, float maxNits, float minNits, float maxFALL)
@@ -3478,15 +3490,15 @@ public:
         m_PendingMaxNits = maxNits;
         m_PendingMinNits = minNits;
         m_PendingMaxFALL = maxFALL;
-        if (m_MetaView)
+        if (m_Channel.View())
         {
-            m_MetaView->IsHdr = isHdr ? 1u : 0u;
-            m_MetaView->MaxNits = maxNits;
-            m_MetaView->MinNits = minNits;
-            m_MetaView->MaxFALL = maxFALL;
+            m_Channel.View()->IsHdr = isHdr ? 1u : 0u;
+            m_Channel.View()->MaxNits = maxNits;
+            m_Channel.View()->MinNits = minNits;
+            m_Channel.View()->MaxFALL = maxFALL;
 			if (m_CachedFormat == DXGI_FORMAT_UNKNOWN)
 			{
-				m_MetaView->DxgiFormat = GuessMetadataFormat();
+				m_Channel.View()->DxgiFormat = GuessMetadataFormat();
 			}
         }
     }
@@ -3500,6 +3512,26 @@ public:
 
 		std::lock_guard<std::mutex> lock(m_ExportMutex);
 
+		// Keep the latest commit during asynchronous device setup. Only
+		// the worker may create the named mapping for a new session.
+		m_ModeWidth = width;
+		m_ModeHeight = height;
+		if (m_Channel.View())
+			PublishModeLocked();
+	}
+
+	void PublishInitialMode()
+	{
+		std::lock_guard<std::mutex> lock(m_ExportMutex);
+		if (m_ModeWidth && m_ModeHeight)
+			PublishModeLocked();
+	}
+
+private:
+	void PublishModeLocked()
+	{
+		const auto width = m_ModeWidth;
+		const auto height = m_ModeHeight;
 		D3D11_TEXTURE2D_DESC desc = {};
 		desc.Width = width;
 		desc.Height = height;
@@ -3522,7 +3554,9 @@ public:
 		vddlog("i", ss.str().c_str());
 	}
 
-private:
+	UINT m_ModeWidth = 0;
+	UINT m_ModeHeight = 0;
+
 	DXGI_FORMAT GuessMetadataFormat() const
 	{
 		return m_PendingIsHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -3541,18 +3575,12 @@ private:
         // Recreate everything since dimensions / format changed.
         TeardownTexture();
 
-        // Build SDDL: Built-in Admin (BA) + Interactive Users (IU), full access.
-        SECURITY_ATTRIBUTES sa = {};
-        PSECURITY_DESCRIPTOR sd = nullptr;
-        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                L"D:(A;;GA;;;BA)(A;;GA;;;IU)", SDDL_REVISION_1, &sd, nullptr))
+        vdd::ObjectSecurity security;
+        if (!security.Init(FrameAcl()))
         {
             vddlog("e", "[VddExport] Failed to build SDDL for shared texture");
             return false;
         }
-        sa.nLength = sizeof(sa);
-        sa.lpSecurityDescriptor = sd;
-        sa.bInheritHandle = FALSE;
 
         D3D11_TEXTURE2D_DESC desc = srcDesc;
         desc.Usage = D3D11_USAGE_DEFAULT;
@@ -3570,7 +3598,6 @@ private:
             std::stringstream ss;
             ss << "[VddExport] CreateTexture2D failed: 0x" << std::hex << hr;
             vddlog("e", ss.str().c_str());
-            LocalFree(sd);
             return false;
         }
 
@@ -3579,41 +3606,38 @@ private:
         if (FAILED(hr))
         {
             vddlog("e", "[VddExport] QueryInterface IDXGIResource1 failed");
-            m_SharedTex.Reset();
-            LocalFree(sd);
+            TeardownTexture();
             return false;
         }
 
         std::wstring texName = L"Global\\ZakoVDD_Frame_" + std::to_wstring(m_MonitorIndex);
         HANDLE ntHandle = nullptr;
-        hr = dxgiRes->CreateSharedHandle(&sa, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, texName.c_str(), &ntHandle);
-        LocalFree(sd);
+        hr = dxgiRes->CreateSharedHandle(security.Get(), DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, texName.c_str(), &ntHandle);
+
         if (FAILED(hr))
         {
             std::stringstream ss;
             ss << "[VddExport] CreateSharedHandle failed: 0x" << std::hex << hr;
             vddlog("e", ss.str().c_str());
-            m_SharedTex.Reset();
+            TeardownTexture();
             return false;
         }
         // The NT handle MUST stay open for the named lookup to remain valid;
         // closing it before consumers open will make OpenSharedResourceByName
         // return E_INVALIDARG even though the texture is still alive in our process.
-        if (m_NtHandle) { CloseHandle(m_NtHandle); }
         m_NtHandle = ntHandle;
 
         hr = m_SharedTex.As(&m_KeyedMutex);
         if (FAILED(hr) || !m_KeyedMutex)
         {
             vddlog("e", "[VddExport] QueryInterface IDXGIKeyedMutex failed");
-            m_SharedTex.Reset();
+            TeardownTexture();
             return false;
         }
 
         if (!EnsureEventAndMetadata(srcDesc))
         {
-            m_KeyedMutex.Reset();
-            m_SharedTex.Reset();
+            TeardownTexture();
             return false;
         }
 
@@ -3631,65 +3655,31 @@ private:
 
     bool EnsureEventAndMetadata(const D3D11_TEXTURE2D_DESC& srcDesc)
     {
-        SECURITY_ATTRIBUTES sa = {};
-        PSECURITY_DESCRIPTOR sd = nullptr;
-        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                L"D:(A;;GA;;;BA)(A;;GA;;;IU)", SDDL_REVISION_1, &sd, nullptr))
+        if (!m_Channel.View())
         {
-            return false;
-        }
-        sa.nLength = sizeof(sa);
-        sa.lpSecurityDescriptor = sd;
-        sa.bInheritHandle = FALSE;
-
-        if (!m_FrameReadyEvent)
-        {
-            std::wstring evName = L"Global\\ZakoVDD_FrameReady_" + std::to_wstring(m_MonitorIndex);
-            m_FrameReadyEvent = CreateEventW(&sa, FALSE, FALSE, evName.c_str());
-            if (!m_FrameReadyEvent)
+            const auto suffix = std::to_wstring(m_MonitorIndex);
+            const auto result = m_Channel.Open((L"Global\\ZakoVDD_Meta_" + suffix).c_str(),
+                                               (L"Global\\ZakoVDD_FrameReady_" + suffix).c_str(),
+                                               FrameAcl(), FrameAcl());
+            if (result.failure)
             {
                 std::stringstream ss;
-                ss << "[VddExport] CreateEventW failed: " << GetLastError();
+                ss << "[VddExport] " << result.failure << " failed: " << result.error;
                 vddlog("e", ss.str().c_str());
-                LocalFree(sd);
                 return false;
             }
+            ZeroMemory(m_Channel.View(), sizeof(SharedFrameMetadata));
+            m_Channel.View()->Magic = 0x5A564446; // 'ZVDF'
+            m_Channel.View()->Version = 1;
         }
 
-        if (!m_MetaMapping)
-        {
-            std::wstring mapName = L"Global\\ZakoVDD_Meta_" + std::to_wstring(m_MonitorIndex);
-            m_MetaMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa,
-                                               PAGE_READWRITE, 0, sizeof(SharedFrameMetadata),
-                                               mapName.c_str());
-            if (!m_MetaMapping)
-            {
-                std::stringstream ss;
-                ss << "[VddExport] CreateFileMappingW failed: " << GetLastError();
-                vddlog("e", ss.str().c_str());
-                LocalFree(sd);
-                return false;
-            }
-            m_MetaView = static_cast<SharedFrameMetadata*>(
-                MapViewOfFile(m_MetaMapping, FILE_MAP_WRITE, 0, 0, sizeof(SharedFrameMetadata)));
-            if (!m_MetaView)
-            {
-                LocalFree(sd);
-                return false;
-            }
-            ZeroMemory(m_MetaView, sizeof(SharedFrameMetadata));
-            m_MetaView->Magic = 0x5A564446; // 'ZVDF'
-            m_MetaView->Version = 1;
-        }
-        LocalFree(sd);
-
-        m_MetaView->Width = srcDesc.Width;
-        m_MetaView->Height = srcDesc.Height;
-        m_MetaView->DxgiFormat = srcDesc.Format;
-        m_MetaView->IsHdr = m_PendingIsHdr ? 1u : 0u;
-        m_MetaView->MaxNits = m_PendingMaxNits;
-        m_MetaView->MinNits = m_PendingMinNits;
-        m_MetaView->MaxFALL = m_PendingMaxFALL;
+        m_Channel.View()->Width = srcDesc.Width;
+        m_Channel.View()->Height = srcDesc.Height;
+        m_Channel.View()->DxgiFormat = srcDesc.Format;
+        m_Channel.View()->IsHdr = m_PendingIsHdr ? 1u : 0u;
+        m_Channel.View()->MaxNits = m_PendingMaxNits;
+        m_Channel.View()->MinNits = m_PendingMinNits;
+        m_Channel.View()->MaxFALL = m_PendingMaxFALL;
         return true;
     }
 
@@ -3707,25 +3697,7 @@ private:
         m_CachedFormat = DXGI_FORMAT_UNKNOWN;
     }
 
-    void Teardown()
-    {
-        TeardownTexture();
-        if (m_MetaView)
-        {
-            UnmapViewOfFile(m_MetaView);
-            m_MetaView = nullptr;
-        }
-        if (m_MetaMapping)
-        {
-            CloseHandle(m_MetaMapping);
-            m_MetaMapping = nullptr;
-        }
-        if (m_FrameReadyEvent)
-        {
-            CloseHandle(m_FrameReadyEvent);
-            m_FrameReadyEvent = nullptr;
-        }
-    }
+    static LPCWSTR FrameAcl() { return L"D:(A;;GA;;;BA)(A;;GA;;;IU)"; }
 
     unsigned int m_MonitorIndex = 0;
     std::shared_ptr<Direct3DDevice> m_Device;
@@ -3733,9 +3705,7 @@ private:
     Microsoft::WRL::ComPtr<IDXGIKeyedMutex> m_KeyedMutex;
 	std::mutex m_ExportMutex;
     HANDLE m_NtHandle = nullptr;
-    HANDLE m_FrameReadyEvent = nullptr;
-    HANDLE m_MetaMapping = nullptr;
-    SharedFrameMetadata* m_MetaView = nullptr;
+    vdd::SharedMetadataChannel<SharedFrameMetadata> m_Channel;
 
     UINT m_CachedWidth = 0;
     UINT m_CachedHeight = 0;
@@ -3753,15 +3723,14 @@ private:
 
 #pragma region SwapChainProcessor
 
-SwapChainProcessor::SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, shared_ptr<Direct3DDevice> Device, HANDLE NewFrameEvent, unsigned int MonitorIndex)
-	: m_hSwapChain(hSwapChain), m_Device(Device), m_hAvailableBufferEvent(NewFrameEvent), m_MonitorIndex(MonitorIndex)
+SwapChainProcessor::SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, shared_ptr<Direct3DDevice> Device, unsigned int MonitorIndex)
+	: m_hSwapChain(hSwapChain), m_Device(Device), m_MonitorIndex(MonitorIndex)
 {
 	stringstream logStream;
 
 	logStream << "Constructing SwapChainProcessor:"
 			  << "\n  SwapChain Handle: " << static_cast<void *>(hSwapChain)
 			  << "\n  Device Pointer: " << static_cast<void *>(Device.get())
-			  << "\n  NewFrameEvent Handle: " << NewFrameEvent
 			  << "\n  Monitor Index: " << MonitorIndex;
 	vddlog("d", logStream.str().c_str());
 
@@ -3777,80 +3746,28 @@ SwapChainProcessor::SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, shared_ptr<Di
 	}
 }
 
-bool SwapChainProcessor::CreateStopEvent()
-{
-	m_hTerminateEvent.Attach(CreateEvent(nullptr, FALSE, FALSE, nullptr));
-	if (!m_hTerminateEvent.Get())
-	{
-		vddlog("e", "Failed to create swap-chain stop event");
-		return false;
-	}
-
-	return true;
-}
-
 bool SwapChainProcessor::Start()
 {
-	if (!m_hTerminateEvent.Get() || m_hThread.Get())
-		return false;
-	m_hThread.Attach(CreateThread(nullptr, 0, RunThread, this, 0, nullptr));
-	if (!m_hThread.Get())
-	{
-		vddlog("e", "Failed to create swap-chain worker");
-		return false;
-	}
-	return true;
+	// Pin the WDF object across an unassign that returns during D3D init.
+	// A failed launch leaves deletion to IddCx.
+	WdfObjectReferenceWithTag((WDFOBJECT)m_hSwapChain, this);
+	if (m_Session.Start(RunThread, this))
+		return true;
+	WdfObjectDereferenceWithTag((WDFOBJECT)m_hSwapChain, this);
+	vddlog("e", "Failed to create swap-chain worker");
+	return false;
 }
 
 SwapChainProcessor::~SwapChainProcessor()
 {
-	stringstream logStream;
-
-	logStream << "Destructing SwapChainProcessor:";
-
-	vddlog("d", logStream.str().c_str());
-	// The worker owns a raw this pointer, so the destructor must not return
-	// until the thread has stopped touching object state.
+	// RunThread borrows this through the very last WDF dereference.
 	Stop(INFINITE);
 }
 
 bool SwapChainProcessor::Stop(DWORD timeoutMs)
 {
-	stringstream logStream;
-
-	if (!m_hThread.Get())
-	{
-		logStream << "No valid thread handle to wait for.";
-		vddlog("e", logStream.str().c_str());
-		return true;
-	}
-
-	// Alert the swap-chain processing thread to terminate
-	if (!SetEvent(m_hTerminateEvent.Get()))
-	{
-		logStream << "Failed to signal terminate event. GetLastError: " << GetLastError();
-		vddlog("e", logStream.str().c_str());
-	}
-
-	const DWORD waitResult = WaitForSingleObject(m_hThread.Get(), timeoutMs);
-	switch (waitResult)
-	{
-	case WAIT_OBJECT_0:
-		vddlog("d", "Thread terminated successfully.");
-		return true;
-	case WAIT_TIMEOUT:
-		// The worker is still inside an IddCx call or WdfObjectDelete(swap chain).
-		// Those can only finish once the IddCx callback that holds the monitor
-		// lock has returned, so the caller must not keep waiting for them here.
-		logStream << "Swap-chain worker did not stop within " << timeoutMs
-		          << " ms; it will be reaped by a later lifecycle call";
-		vddlog("w", logStream.str().c_str());
-		return false;
-	default:
-		logStream << "Unexpected result from WaitForSingleObject: " << waitResult << ". GetLastError: " << GetLastError();
-		vddlog("e", logStream.str().c_str());
-		return false;
-	}
+	m_Session.RequestStop();
+	return m_Session.Join(timeoutMs);
 }
 
 void SwapChainProcessor::PublishModeMetadata(const DISPLAYCONFIG_VIDEO_SIGNAL_INFO& mode)
@@ -3875,112 +3792,57 @@ void SwapChainProcessor::UpdateHdrMetadata(bool isHdr, float maxNits, float minN
 	m_Exporter->UpdateHdrMetadata(isHdr, maxNits, minNits, maxFALL);
 }
 
-DWORD CALLBACK SwapChainProcessor::RunThread(LPVOID Argument)
+void SwapChainProcessor::ReleaseResources()
 {
-	stringstream logStream;
-
-	logStream << "RunThread started. Argument: " << Argument;
-	vddlog("d", logStream.str().c_str());
-
-	reinterpret_cast<SwapChainProcessor *>(Argument)->Run();
-	return 0;
+	// A detached worker may sit in the retirement list until the next
+	// lifecycle callback. Do not retain its textures or D3D device there.
+	if (m_Exporter)
+		m_Exporter->Close();
+	m_Device.reset();
 }
 
-void SwapChainProcessor::Run()
+DWORD CALLBACK SwapChainProcessor::RunThread(LPVOID argument)
 {
-	stringstream logStream;
-
-	logStream << "Run method started.";
-	vddlog("d", logStream.str().c_str());
-
-	// For improved performance, make use of the Multimedia Class Scheduler Service, which will intelligently
-	// prioritize this thread for improved throughput in high CPU-load scenarios.
-	// Use "Pro Audio" task for highest priority scheduling (lower latency than "Distribution" or "Playback").
-	DWORD AvTask = 0;
-	HANDLE AvTaskHandle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &AvTask);
-
-	if (AvTaskHandle)
+	auto& worker = *static_cast<SwapChainProcessor*>(argument);
+	auto& session = worker.m_Session;
+	HANDLE task = nullptr;
+	try
 	{
-		// Additionally boost thread priority within the MMCSS task
-		if (!AvSetMmThreadPriority(AvTaskHandle, AVRT_PRIORITY_CRITICAL))
+		if (!session.Cancelled())
 		{
-			logStream.str("");
-			logStream << "Failed to set MMCSS priority to CRITICAL. GetLastError: " << GetLastError();
-			vddlog("w", logStream.str().c_str());
-		}
-		logStream.str("");
-		logStream << "Multimedia thread characteristics set successfully (Pro Audio). AvTask: " << AvTask;
-		vddlog("d", logStream.str().c_str());
-	}
-	else
-	{
-		logStream.str("");
-		logStream << "Failed to set multimedia thread characteristics. GetLastError: " << GetLastError();
-		vddlog("e", logStream.str().c_str());
-	}
-
-	// Also set regular thread priority as high as possible (in case MMCSS doesn't fully apply)
-	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-
-	RunCore();
-
-	logStream.str("");
-	logStream << "Core processing function RunCore() completed.";
-	vddlog("d", logStream.str().c_str());
-
-	// Always delete the swap-chain object when swap-chain processing loop terminates in order to kick the system to
-	// provide a new swap-chain if necessary.
-	if (m_hSwapChain)
-	{
-		try
-		{
-			// Attempt graceful cleanup first
-			vddlog("d", "Attempting graceful swap-chain cleanup");
-
-			// Give the system time to complete any pending operations
-			Sleep(10);
-
-			WdfObjectDelete((WDFOBJECT)m_hSwapChain);
-			logStream.str("");
-			logStream << "Swap-chain object deleted successfully.";
-			vddlog("d", logStream.str().c_str());
-			m_hSwapChain = nullptr;
-		}
-		catch (const std::exception &e)
-		{
-			stringstream errorStream;
-			errorStream << "Exception while deleting swap-chain: " << e.what();
-			vddlog("e", errorStream.str().c_str());
-			m_hSwapChain = nullptr; // Mark as null to prevent further access
-		}
-		catch (...)
-		{
-			vddlog("e", "Unknown exception while deleting swap-chain");
-			m_hSwapChain = nullptr; // Mark as null to prevent further access
+			const HRESULT hr = worker.m_Device->Init();
+			if (FAILED(hr))
+			{
+				// Deletion requests a replacement. Bound the retry rate on a
+				// failing adapter without delaying an explicit cancellation.
+				vddlog("e", "Swap-chain D3D initialization failed");
+				WaitForSingleObject(session.StopEvent(), 250);
+			}
+			else if (session.BeginProcessing())
+			{
+				DWORD index = 0;
+				task = AvSetMmThreadCharacteristicsW(L"Pro Audio", &index);
+				if (task)
+					AvSetMmThreadPriority(task, AVRT_PRIORITY_CRITICAL);
+				SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+				worker.RunCore();
+			}
 		}
 	}
-	else
+	catch (...)
 	{
-		logStream.str("");
-		logStream << "No valid swap-chain object to delete.";
-		vddlog("d", logStream.str().c_str());
+		vddlog("e", "Exception in swap-chain worker");
 	}
-	/*
-	AvRevertMmThreadCharacteristics(AvTaskHandle);
-	*/
-	// error handling when reversing multimedia thread characteristics
-	if (AvRevertMmThreadCharacteristics(AvTaskHandle))
-	{
-		logStream.str("");
-		logStream << "Multimedia thread characteristics reverted successfully.";
-		vddlog("d", logStream.str().c_str());
-	}
-	else
-	{
-		logStream.str("");
-		logStream << "Failed to revert multimedia thread characteristics. GetLastError: " << GetLastError();
-		vddlog("e", logStream.str().c_str());
-	}
+
+	// No more IddCx calls or publications. Cleanup can block until the
+	// unassign callback returns, so notify it before deleting the chain.
+	session.EndProcessing();
+	if (task)
+		AvRevertMmThreadCharacteristics(task);
+	worker.ReleaseResources();
+	WdfObjectDelete((WDFOBJECT)worker.m_hSwapChain);
+	WdfObjectDereferenceWithTag((WDFOBJECT)worker.m_hSwapChain, &worker);
+	return 0;
 }
 
 void SwapChainProcessor::RunCore()
@@ -4000,6 +3862,8 @@ void SwapChainProcessor::RunCore()
 	IDARG_IN_SWAPCHAINSETDEVICE SetDevice = {};
 	SetDevice.pDevice = DxgiDevice.Get();
 
+	if (m_Session.Cancelled())
+		return;
 	hr = IddCxSwapChainSetDevice(m_hSwapChain, &SetDevice);
 	if (FAILED(hr))
 	{
@@ -4013,6 +3877,9 @@ void SwapChainProcessor::RunCore()
 		}
 		return;
 	}
+
+	if (m_Session.Cancelled())
+		return;
 
 	// Raise GPU priority to realtime for this device to avoid starvation under heavy GPU load (IddCx 1.9+)
 	if (IDD_IS_FUNCTION_AVAILABLE(IddCxSetRealtimeGPUPriority))
@@ -4032,6 +3899,9 @@ void SwapChainProcessor::RunCore()
 		}
 	}
 
+	if (m_Exporter && !m_Session.Cancelled())
+		m_Exporter->PublishInitialMode();
+
 	// Cache function availability check outside the loop for better performance
 	const bool useBuffer2 = IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainReleaseAndAcquireBuffer2);
 
@@ -4042,7 +3912,7 @@ void SwapChainProcessor::RunCore()
 		// E_PENDING wait below is the only other place the event is checked, so a
 		// worker that never runs out of frames would otherwise keep going after
 		// an unassign until IddCx's callback watchdog fires.
-		if (WaitForSingleObject(m_hTerminateEvent.Get(), 0) == WAIT_OBJECT_0)
+		if (m_Session.Cancelled())
 		{
 			break;
 		}
@@ -4072,8 +3942,8 @@ void SwapChainProcessor::RunCore()
 			// We must wait for a new buffer
 			HANDLE WaitHandles[] =
 				{
-					m_hAvailableBufferEvent,
-					m_hTerminateEvent.Get()};
+					m_Session.FrameEvent(),
+					m_Session.StopEvent()};
 			// Let the kernel wake us on the event.
 			DWORD WaitResult = WaitForMultipleObjects(ARRAYSIZE(WaitHandles), WaitHandles, FALSE, INFINITE);
 
@@ -4106,7 +3976,7 @@ void SwapChainProcessor::RunCore()
 			// VDD->Sunshine direct-capture export. Best-effort, never throws,
 			// failure here MUST NOT stall the IddCx swap-chain loop.
 			// ==============================
-			if (m_Exporter)
+			if (m_Exporter && !m_Session.Cancelled())
 			{
 				m_Exporter->PushFrame(AcquiredBuffer.Get());
 			}
@@ -5240,15 +5110,32 @@ NTSTATUS IndirectDeviceContext::AssignSwapChain(IDDCX_MONITOR Monitor, UINT64 ge
 	if (monitor == m_Monitors.end())
 		return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
 
-	return StartSwapChainLocked(monitor->first, generation, Monitor, SwapChain, RenderAdapter, NewFrameEvent)
+	// A monitor can receive another assign or unassign while we drain
+	// its old publisher. Never start a stale assignment after relocking.
+	const auto index = monitor->first;
+	const UINT64 assignment = ++m_Monitors.at(index).assignment;
+	auto previous = DetachProcessorLocked(Monitor);
+	lock.unlock();
+	RetireProcessor(std::move(previous), Monitor, 0);
+	if (!WaitForProcessorRetirement(Monitor, AssignJoinTimeoutMs))
+		return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+
+	lock = LockForMonitorCallback(generation);
+	if (!lock)
+		return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+	const auto current = FindActiveMonitorLocked(Monitor, generation);
+	if (current == m_Monitors.end() || current->first != index || current->second.assignment != assignment)
+		return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+
+	return StartSwapChainLocked(index, generation, Monitor, SwapChain, RenderAdapter, NewFrameEvent)
 		? STATUS_SUCCESS : STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
 }
 
-bool IndirectDeviceContext::StartProcessorLocked(IDDCX_MONITOR monitor, UINT64 generation, std::unique_ptr<SwapChainProcessor> processor)
+bool IndirectDeviceContext::StartProcessorLocked(IDDCX_MONITOR monitor, UINT64 generation, HANDLE frame, std::unique_ptr<SwapChainProcessor> processor)
 {
 	// Prepare the stop event and both entries before launching the worker.
 	// Unassign can signal the event even if CreateThread is still in progress.
-	if (!processor->CreateStopEvent())
+	if (!processor->Prepare(frame))
 		return false;
 	try
 	{
@@ -5257,7 +5144,7 @@ bool IndirectDeviceContext::StartProcessorLocked(IDDCX_MONITOR monitor, UINT64 g
 			return false;
 		{
 			std::lock_guard<std::mutex> lock(m_RetirementMutex);
-			m_workerStopEvents[monitor] = {generation, slot.first->second->m_hTerminateEvent.Get()};
+			m_workerStopEvents[monitor] = {generation, slot.first->second->StopEvent()};
 		}
 		if (slot.first->second->Start())
 			return true;
@@ -5279,106 +5166,74 @@ bool IndirectDeviceContext::StartProcessorLocked(IDDCX_MONITOR monitor, UINT64 g
 
 bool IndirectDeviceContext::StartSwapChainLocked(unsigned int monitorIndex, UINT64 generation, IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent)
 {
-	// The previous processor is stopped with a bound, see the join timeouts in
-	// Driver.h. One that is still busy stays in the retirement list, so the
-	// cursor event it was set up with stays open and the cursor is not set up
-	// again for this assignment until it is gone.
-	RetireProcessor(DetachProcessorLocked(Monitor), Monitor, AssignJoinTimeoutMs);
-	const bool cursorAvailable = WaitForProcessorRetirement(Monitor, AssignJoinTimeoutMs);
-
-	auto Device = make_shared<Direct3DDevice>(RenderAdapter);
-	HRESULT hr = Device->Init();
-	if (FAILED(hr))
+	auto device = std::make_shared<Direct3DDevice>(RenderAdapter);
+	auto processor = std::make_unique<SwapChainProcessor>(SwapChain, device, monitorIndex);
+	auto modeIt = m_CommittedTargetModes.find(Monitor);
+	if (modeIt != m_CommittedTargetModes.end())
 	{
-		stringstream ss;
-		ss << "Failed to initialize Direct3DDevice. HRESULT: " << hr << ". Abandoning swap-chain.";
-		vddlog("e", ss.str().c_str());
-		return false;
+		processor->PublishModeMetadata(modeIt->second);
+	}
+
+	{
+		lock_guard<mutex> hdrLock(s_HdrSettingsMutex);
+		auto hdrIt = s_MonitorHdrSettingsMap.find(Monitor);
+		if (hdrIt != s_MonitorHdrSettingsMap.end())
+		{
+			processor->UpdateHdrMetadata(hdrIt->second.isHdr,
+			                                hdrIt->second.maxNits,
+			                                hdrIt->second.minNits,
+			                                hdrIt->second.maxFALL);
+		}
+	}
+
+	ReleaseCursorEventLocked(Monitor, true);
+	if (hardwareCursor)
+	{
+		HANDLE hMouseEvent = CreateEventA(
+			nullptr,
+			false,
+			false,
+			nullptr);  // Use null name to allow multiple monitors to each have their own event
+
+		if (!hMouseEvent)
+		{
+			vddlog("e", "Failed to create mouse event. No hardware cursor supported!");
+			return StartProcessorLocked(Monitor, generation, NewFrameEvent, std::move(processor));
+		}
+
+		m_MouseEvents[Monitor] = hMouseEvent;
+
+		IDDCX_CURSOR_CAPS cursorInfo = {};
+		ZAKO_IDDCX_STRUCT_INIT(cursorInfo, IDDCX_CURSOR_CAPS);
+		cursorInfo.ColorXorCursorSupport = IDDCX_XOR_CURSOR_SUPPORT_FULL;
+		cursorInfo.AlphaCursorSupport = alphaCursorSupport;
+
+		cursorInfo.MaxX = CursorMaxX;
+		cursorInfo.MaxY = CursorMaxY;
+
+		IDARG_IN_SETUP_HWCURSOR hwCursor = {};
+		hwCursor.CursorInfo = cursorInfo;
+		hwCursor.hNewCursorDataAvailable = hMouseEvent;
+
+		NTSTATUS Status = IddCxMonitorSetupHardwareCursor(
+			Monitor,
+			&hwCursor);
+
+		if (FAILED(Status))
+		{
+			CloseHandle(hMouseEvent);
+			m_MouseEvents.erase(Monitor);
+			vddlog("e", "Failed to setup hardware cursor");
+			return StartProcessorLocked(Monitor, generation, NewFrameEvent, std::move(processor));
+		}
+
+		vddlog("d", "Hardware cursor setup completed successfully.");
 	}
 	else
 	{
-		vddlog("d", "Creating a new swap-chain processing thread.");
-
-		// If a previous processor for this monitor is still retiring, skip creating
-		// SharedFrameExporter so it does not collide on Global\ZakoVDD_Frame_<index>.
-		const unsigned int exportMonitorIndex = cursorAvailable ? monitorIndex : 0xFFFFFFFFu;
-		auto processor = std::make_unique<SwapChainProcessor>(SwapChain, Device, NewFrameEvent, exportMonitorIndex);
-		if (!StartProcessorLocked(Monitor, generation, std::move(processor)))
-			return false;
-
-		auto procIt = m_ProcessingThreads.find(Monitor);
-		if (procIt != m_ProcessingThreads.end() && procIt->second)
-		{
-			auto modeIt = m_CommittedTargetModes.find(Monitor);
-			if (modeIt != m_CommittedTargetModes.end())
-			{
-				procIt->second->PublishModeMetadata(modeIt->second);
-			}
-
-			lock_guard<mutex> hdrLock(s_HdrSettingsMutex);
-			auto hdrIt = s_MonitorHdrSettingsMap.find(Monitor);
-			if (hdrIt != s_MonitorHdrSettingsMap.end())
-			{
-				procIt->second->UpdateHdrMetadata(hdrIt->second.isHdr,
-				                                hdrIt->second.maxNits,
-				                                hdrIt->second.minNits,
-				                                hdrIt->second.maxFALL);
-			}
-		}
-
-		const bool cursorEventReleased = hardwareCursor && ReleaseCursorEventLocked(Monitor, cursorAvailable);
-		if (hardwareCursor && !cursorEventReleased)
-		{
-			vddlog("w", "Previous swap-chain worker for this monitor is still stopping; hardware cursor setup is skipped for the new swap chain");
-		}
-		if (cursorEventReleased)
-		{
-			HANDLE hMouseEvent = CreateEventA(
-				nullptr,
-				false,
-				false,
-				nullptr);  // Use null name to allow multiple monitors to each have their own event
-
-			if (!hMouseEvent)
-			{
-				vddlog("e", "Failed to create mouse event. No hardware cursor supported!");
-				return true;
-			}
-
-			m_MouseEvents[Monitor] = hMouseEvent;
-
-			IDDCX_CURSOR_CAPS cursorInfo = {};
-			ZAKO_IDDCX_STRUCT_INIT(cursorInfo, IDDCX_CURSOR_CAPS);
-			cursorInfo.ColorXorCursorSupport = IDDCX_XOR_CURSOR_SUPPORT_FULL;
-			cursorInfo.AlphaCursorSupport = alphaCursorSupport;
-
-			cursorInfo.MaxX = CursorMaxX;
-			cursorInfo.MaxY = CursorMaxY;
-
-			IDARG_IN_SETUP_HWCURSOR hwCursor = {};
-			hwCursor.CursorInfo = cursorInfo;
-			hwCursor.hNewCursorDataAvailable = hMouseEvent;
-
-			NTSTATUS Status = IddCxMonitorSetupHardwareCursor(
-				Monitor,
-				&hwCursor);
-
-			if (FAILED(Status))
-			{
-				CloseHandle(hMouseEvent);
-				m_MouseEvents.erase(Monitor);
-				vddlog("e", "Failed to setup hardware cursor");
-				return true;
-			}
-
-			vddlog("d", "Hardware cursor setup completed successfully.");
-		}
-		else
-		{
-			vddlog("d", "Hardware cursor is disabled or its event is still in use, Skipped creation.");
-		}
+		vddlog("d", "Hardware cursor is disabled or its event is still in use, Skipped creation.");
 	}
-	return true;
+	return StartProcessorLocked(Monitor, generation, NewFrameEvent, std::move(processor));
 }
 
 void IndirectDeviceContext::CommitModes(const IDARG_IN_COMMITMODES* pInArgs)
@@ -5487,8 +5342,10 @@ void IndirectDeviceContext::UnassignSwapChain(IDDCX_MONITOR Monitor, UINT64 gene
 				SetEvent(signal->second.second);
 			return;
 		}
-		if (FindActiveMonitorLocked(Monitor, generation) == m_Monitors.end())
+		const auto active = FindActiveMonitorLocked(Monitor, generation);
+		if (active == m_Monitors.end())
 			return;
+		++m_Monitors.at(active->first).assignment;
 		vddlog("i", "Unassigning Swapchain. Processing will be stopped.");
 		processingThread = DetachProcessorLocked(Monitor);
 		if (!processingThread)
@@ -5497,12 +5354,11 @@ void IndirectDeviceContext::UnassignSwapChain(IDDCX_MONITOR Monitor, UINT64 gene
 		}
 	}
 
-	// The join is bounded and runs with m_monitorsMutex released, see the join
-	// timeouts in Driver.h. A worker that is still busy is reaped by a later
-	// lifecycle call; IddCx releases the swap chain itself once this callback
-	// returns. The Sleep(50)/Sleep(25) that used to surround the join only
-	// delayed the callback.
-	RetireProcessor(std::move(processingThread), Monitor, UnassignJoinTimeoutMs);
+	// Wait only for frame/cursor calls. WDF cleanup may itself need this
+	// callback to return. Only a signalled thread handle permits destruction.
+	if (processingThread)
+		processingThread->StopForUnassign(UnassignJoinTimeoutMs);
+	RetireProcessor(std::move(processingThread), Monitor, 0);
 }
 
 void IndirectDeviceContext::UnassignAllSwapChains()
@@ -5512,6 +5368,8 @@ void IndirectDeviceContext::UnassignAllSwapChains()
 		std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
 
 		vddlog("i", "Unassigning all SwapChains.");
+		for (auto& entry : m_Monitors)
+			++entry.second.assignment;
 		vector<IDDCX_MONITOR> monitors;
 		monitors.reserve(m_ProcessingThreads.size());
 		for (const auto &entry : m_ProcessingThreads)
@@ -5547,6 +5405,10 @@ std::unique_ptr<SwapChainProcessor> IndirectDeviceContext::DetachProcessorLocked
 		m_workerStopEvents.erase(Monitor);
 		++m_RetiringProcessors[Monitor];
 	}
+	// Revoke the worker before making detachment visible to callbacks.
+	// No wait here: initialization and cleanup run outside this lock.
+	if (scIt->second)
+		scIt->second->RequestStop();
 	auto processor = std::move(scIt->second);
 	m_ProcessingThreads.erase(scIt);
 	return processor;

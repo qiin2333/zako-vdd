@@ -27,12 +27,17 @@
 #include <utility>
 #include <vector>
 
+#include <avrt.h>
+#include "../../Common/Include/SharedMetadataChannel.h"
+static thread_local bool failThread=false;
+#define CreateThread(...) (failThread ? nullptr : ::CreateThread(__VA_ARGS__))
+#include "../../Common/Include/SwapChainSession.h"
+#undef CreateThread
+
 using namespace std;
 using IDDCX_MONITOR = void*;
 using IDDCX_SWAPCHAIN = void*;
 using Microsoft::WRL::Wrappers::Event;
-namespace Microsoft { namespace WRL { namespace Wrappers { typedef HandleT<HandleTraits::HANDLENullTraits> Thread; } } }
-using Microsoft::WRL::Wrappers::Thread;
 using Clock = chrono::steady_clock;
 
 // The driver logs through vddlog(); the harness discards it.
@@ -43,18 +48,48 @@ static void vddlog(const char*, const char*) {}
 static mutex s_HdrSettingsMutex;
 static map<IDDCX_MONITOR,MonitorHdrSettings> s_MonitorHdrSettingsMap;
 
-// Worker double: a real thread that returns once terminate is signaled and its
-// exit gate is open. A gated worker models one that is still inside an IddCx
-// call; Release() models the IddCx callback returning. Stop() and the
-// destructor are the production bodies.
+// Execute the production launch, cancellation and WDF ownership paths.
+// Gates model a slow D3D init, an in-flight frame, and slow WDF cleanup.
+struct WorkerObject {
+    int references=0,deletes=0;
+    Event deleting{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
+    Event cleanup{CreateEventW(nullptr,TRUE,TRUE,nullptr)};
+};
+using WDFOBJECT=WorkerObject*;
+static void WdfObjectReferenceWithTag(WDFOBJECT object,void*) { ++object->references; }
+static void WdfObjectDereferenceWithTag(WDFOBJECT object,void*) { --object->references; }
+static void WdfObjectDelete(WDFOBJECT object) {
+    ++object->deletes;
+    SetEvent(object->deleting.Get());
+    WaitForSingleObject(object->cleanup.Get(),5000);
+}
+struct TestDevice {
+    Event entered{CreateEventW(nullptr,TRUE,FALSE,nullptr)},ready{CreateEventW(nullptr,TRUE,TRUE,nullptr)};
+    HRESULT result=S_OK;
+    HRESULT Init() {
+        SetEvent(entered.Get());
+        WaitForSingleObject(ready.Get(),5000);
+        return result;
+    }
+};
 class SwapChainProcessor {
 public:
     explicit SwapChainProcessor(bool gated) : m_hExitGate(CreateEventW(nullptr,TRUE,gated?FALSE:TRUE,nullptr)) {}
-    bool failEvent=false,failThread=false;
-    bool CreateStopEvent();
+    WorkerObject chain;
+    WorkerObject* m_hSwapChain=&chain;
+    unique_ptr<TestDevice> m_Device=make_unique<TestDevice>();
+    Event bound{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
+    vdd::SwapChainSession m_Session;
+    bool failEvent=false;
+    bool Prepare(HANDLE frame) { return m_Session.Prepare(failEvent ? nullptr : frame); }
+    HANDLE StopEvent() const { return m_Session.StopEvent(); }
+    void RequestStop() { m_Session.RequestStop(); }
+    void StopForUnassign(DWORD ms) { m_Session.StopForUnassign(ms); }
     bool Start();
     void StartTestWorker() {
-        if(!CreateStopEvent() || !Start()) throw runtime_error("failed to start test worker");
+        Event frame(CreateEventW(nullptr,FALSE,FALSE,nullptr));
+        if(!Prepare(frame.Get()) || !Start() || WaitForSingleObject(bound.Get(),2000)!=WAIT_OBJECT_0)
+            throw runtime_error("failed to start test worker");
     }
     friend class IndirectDeviceContext;
     ~SwapChainProcessor();
@@ -66,27 +101,20 @@ public:
         published={isHdr,peak,minNits,fall};
     }
     void Release() { SetEvent(m_hExitGate.Get()); }
-    bool WaitForExit(DWORD ms) const { return WaitForSingleObject(m_hThread.Get(),ms)==WAIT_OBJECT_0; }
+    bool WaitForExit(DWORD ms) const { return m_Session.Join(ms); }
     bool Exited() const { return WaitForExit(0); }
 private:
-    static DWORD WINAPI RunThread(LPVOID argument) {
-        auto* self=static_cast<SwapChainProcessor*>(argument);
-        if(WaitForSingleObject(self->m_hTerminateEvent.Get(),INFINITE)==WAIT_OBJECT_0)
-            WaitForSingleObject(self->m_hExitGate.Get(),INFINITE);
-        return 0;
+    static DWORD CALLBACK RunThread(LPVOID);
+    void ReleaseResources() {}
+    void RunCore() {
+        SetEvent(bound.Get());
+        if(WaitForSingleObject(StopEvent(),INFINITE)==WAIT_OBJECT_0)
+            WaitForSingleObject(m_hExitGate.Get(),INFINITE);
     }
-    Thread m_hThread;
-    Event m_hTerminateEvent;
     Event m_hExitGate;
 };
-// Inject only the two OS allocation failures into the production Start().
-#pragma push_macro("CreateEvent")
-#undef CreateEvent
-#define CreateEvent(...) (failEvent ? nullptr : CreateEventW(__VA_ARGS__))
-#define CreateThread(...) (failThread ? nullptr : ::CreateThread(__VA_ARGS__))
 #include "start.inc"
-#undef CreateThread
-#pragma pop_macro("CreateEvent")
+#include "worker.inc"
 #include "stop.inc"
 
 // Count ownership transfers at the WDF/IddCx boundary. No device is installed.
@@ -186,7 +214,8 @@ bool IndirectDeviceContext::DepartMonitor(unsigned index,IDDCX_MONITOR monitor) 
 }
 void IndirectDeviceContext::CleanupDepartedMonitorLocked(unsigned,IDDCX_MONITOR) {}
 bool IndirectDeviceContext::StartSwapChainLocked(unsigned index,UINT64 generation,IDDCX_MONITOR monitor,IDDCX_SWAPCHAIN,LUID,HANDLE) {
-    if(nextWorker && !StartProcessorLocked(monitor,generation,std::move(nextWorker))) return false;
+    Event frame(CreateEventW(nullptr,FALSE,FALSE,nullptr));
+    if(nextWorker && !StartProcessorLocked(monitor,generation,frame.Get(),std::move(nextWorker))) return false;
     started.push_back(index);
     return true;
 }
@@ -220,6 +249,104 @@ int main() {
         catch(const exception& ex) {++failed;cout<<"FAIL "<<name<<": "<<ex.what()<<'\n';}
     };
     constexpr auto abandon=STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+    test("frame_event_is_owned_and_stop_is_sticky",[]{
+        vdd::SwapChainSession session;
+        Event frame(CreateEventW(nullptr,TRUE,TRUE,nullptr));
+        Require(!session.Prepare(nullptr) && session.Prepare(frame.Get()),"frame event preparation failed");
+        frame.Close();
+        Require(WaitForSingleObject(session.FrameEvent(),0)==WAIT_OBJECT_0,"frame event was borrowed");
+        Require(!SetEvent(session.FrameEvent()) && GetLastError()==ERROR_ACCESS_DENIED,"copy has write access");
+        session.RequestStop();
+        Require(session.Cancelled() && session.Cancelled() && !session.BeginProcessing(),"stop was consumed");
+    });
+    test("unassign_during_device_init_cannot_bind_late",[]{
+        IndirectDeviceContext ctx;
+        IDARG_IN_MONITORCREATE req;
+        auto h=ctx.CreateAndArriveMonitorLocked(0,req,{1});
+        ctx.nextWorker=make_unique<SwapChainProcessor>(false);
+        auto* worker=ctx.nextWorker.get();
+        auto& device=*worker->m_Device;
+        ResetEvent(device.ready.Get());
+        const auto gen=req.context.monitorGeneration;
+        Require(ctx.Assign(h,gen)==STATUS_SUCCESS,"async assignment failed");
+        Require(WaitForSingleObject(device.entered.Get(),2000)==WAIT_OBJECT_0,"init did not run");
+        ctx.UnassignSwapChain(h,gen);
+        Require(ctx.RetiringCount(h)==1 && !worker->Exited(),"lost initializing worker");
+        SetEvent(device.ready.Get());
+        Require(worker->WaitForExit(2000),"worker did not exit");
+        Require(WaitForSingleObject(worker->bound.Get(),0)==WAIT_TIMEOUT,"cancelled session entered frame loop");
+        Require(worker->chain.deletes==1 && worker->chain.references==0,"bad WDF lifetime");
+        Require(ctx.WaitForProcessorRetirement(h,1000),"worker was not reaped");
+    });
+    test("init_failure_is_interruptible_and_deletes_once",[]{
+        SwapChainProcessor worker(false);
+        Event frame(CreateEventW(nullptr,FALSE,FALSE,nullptr));
+        worker.m_Device->result=E_FAIL;
+        Require(worker.Prepare(frame.Get()) && worker.Start(),"worker failed to start");
+        Require(WaitForSingleObject(worker.m_Device->entered.Get(),2000)==WAIT_OBJECT_0,"init did not run");
+        Require(worker.Stop(2000) && worker.Stop(0),"failed init stranded worker");
+        Require(worker.chain.deletes==1 && worker.chain.references==0,"failed init leaked ownership");
+        Require(WaitForSingleObject(worker.bound.Get(),0)==WAIT_TIMEOUT,"failed init entered frame loop");
+    });
+    test("unassign_does_not_join_blocked_wdf_delete",[]{
+        SwapChainProcessor worker(false);
+        ResetEvent(worker.chain.cleanup.Get());
+        worker.StartTestWorker();
+        worker.StopForUnassign(2000);
+        const bool stopped=WaitForSingleObject(worker.chain.deleting.Get(),1000)==WAIT_OBJECT_0 && !worker.Exited();
+        SetEvent(worker.chain.cleanup.Get());
+        Require(stopped && worker.WaitForExit(2000),"cleanup confused with quiescence");
+        Require(worker.chain.deletes==1 && worker.chain.references==0,"bad cleanup count");
+    });
+    test("busy_publisher_blocks_replacement_until_exit",[=]{
+        IndirectDeviceContext ctx;
+        auto h=ctx.Seed(0,true);
+        RetiredReleaser releaser{ctx};
+        auto* previous=ctx.m_ProcessingThreads.at(h).get();
+        Require(ctx.Assign(h,1)==abandon && ctx.started.empty(),"two publishers admitted");
+        previous->Release();
+        Require(ctx.WaitForProcessorRetirement(h,1000),"old publisher did not exit");
+        Require(ctx.Assign(h,1)==STATUS_SUCCESS,"retry was rejected");
+    });
+    test("metadata_creation_rolls_back_and_retries",[]{
+        const auto name=L"Local\\ZakoTest_"+to_wstring(GetCurrentProcessId());
+        const auto ready=name+L"_ready";
+        constexpr auto acl=L"D:(A;;GA;;;WD)";
+        vdd::SharedMetadataChannel<DWORD> channel;
+        auto open=[&]{return channel.Open(name.c_str(),ready.c_str(),acl,acl,131072);};
+        auto empty=[&]{return !channel.View() && !channel.Ready() && !channel.Mapping();};
+        Require(channel.Open(nullptr,nullptr,L"invalid",acl).failure && empty(),"SDDL failure not rolled back");
+        Event conflict(CreateEventW(nullptr,FALSE,FALSE,name.c_str()));
+        Require(open().failure && empty(),"mapping name conflict not rolled back");
+        conflict.Close();
+        Event undersized(CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,4096,name.c_str()));
+        const auto result=open();
+        Require(result.failure && string(result.failure)=="MapViewOfFile" && empty(),"view failure retained mapping");
+        undersized.Close();
+        Event wrongType(CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,4096,ready.c_str()));
+        Require(open().failure && empty(),"event failure retained mapping");
+        wrongType.Close();
+        Require(!open().failure && channel.View(),"retry failed");
+        *channel.View()=42;
+        vdd::SharedMetadataChannel<DWORD> reconnect;
+        auto reopened=reconnect.Open(name.c_str(),ready.c_str(),acl,acl,131072);
+        Require(!reopened.failure && reopened.existing && *reconnect.View()==42,"reopen cleared payload");
+        Require(channel.Notify() && WaitForSingleObject(reconnect.Ready(),0)==WAIT_OBJECT_0 &&
+                WaitForSingleObject(reconnect.Ready(),0)==WAIT_TIMEOUT,"event is not auto-reset");
+    });
+    test("metadata_repeated_unnamed_channels_release_handles",[]{
+        constexpr auto acl=L"D:(A;;GA;;;WD)";
+        DWORD before=0,after=0;
+        Require(GetProcessHandleCount(GetCurrentProcess(),&before)!=FALSE,"no handle count");
+        for(int i=0;i<100;++i) {
+            vdd::SharedMetadataChannel<DWORD> channel;
+            const auto result=channel.Open(nullptr,nullptr,acl,acl);
+            Require(!result.failure && !result.existing,"failed to open unnamed channel");
+            channel.Reset();
+            Require(!channel.View() && !channel.Mapping() && !channel.Ready(),"reset leaked handles");
+        }
+        Require(GetProcessHandleCount(GetCurrentProcess(),&after) && after<=before,"handle count grew");
+    });
     test("worker_start_failure_leaves_swapchain_with_iddcx",[=]{
         IndirectDeviceContext ctx;
         IDARG_IN_MONITORCREATE req;
@@ -228,8 +355,13 @@ int main() {
         for(bool failEvent:{true,false}) {
             ctx.nextWorker=make_unique<SwapChainProcessor>(false);
             ctx.nextWorker->failEvent=failEvent;
-            ctx.nextWorker->failThread=!failEvent;
-            Require(ctx.Assign(h,generation)==abandon,"driver accepted a swap chain without a worker");
+            WorkerObject chain;
+            ctx.nextWorker->m_hSwapChain=&chain;
+            failThread=!failEvent;
+            const auto status=ctx.Assign(h,generation);
+            failThread=false;
+            Require(chain.references==0 && chain.deletes==0,"failed start transferred ownership");
+            Require(status==abandon,"driver accepted a swap chain without a worker");
             Require(ctx.m_ProcessingThreads.empty() && ctx.m_workerStopEvents.empty(),"partial worker published");
         }
         ctx.nextWorker=make_unique<SwapChainProcessor>(false);
@@ -475,11 +607,11 @@ int main() {
         ctx.UnassignSwapChain(monitor,2);
         Require(ctx.m_ProcessingThreads.empty(),"current callback did not stop worker");
     });
-    test("ungated_worker_unassign_destroys_it",[]{
+    test("ungated_worker_unassign_is_reapable",[]{
         IndirectDeviceContext ctx;const auto monitor=ctx.Seed(0,false);
         ctx.UnassignSwapChain(monitor);
         Require(ctx.m_ProcessingThreads.empty(),"processor still attached");
-        Require(ctx.m_RetiredProcessors.empty() && ctx.RetiringCount(monitor)==0,"stopped worker was retired instead of destroyed");
+        Require(ctx.WaitForProcessorRetirement(monitor,1000),"stopped worker could not be reaped");
     });
     test("gated_worker_unassign_is_bounded_and_retires",[]{
         IndirectDeviceContext ctx;const auto monitor=ctx.Seed(0,true);

@@ -4,6 +4,7 @@
 #define NOMINMAX
 #define WIN32_NO_STATUS
 #include <windows.h>
+#include "../../Common/Include/IdleRestart.h"
 #include <winternl.h>
 #undef WIN32_NO_STATUS
 #include <ntstatus.h>
@@ -155,6 +156,7 @@ public:
     // Signalled by the test-only checkpoint in the extracted lock loop.
     Event callbackBlocked{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
     #include "registration.inc"
+    #include "idle.inc"
     function<bool(unsigned,IDDCX_MONITOR)> onDeparture;
     vector<unsigned> started;
     bool DestroyMonitor(unsigned index);
@@ -249,6 +251,47 @@ int main() {
         catch(const exception& ex) {++failed;cout<<"FAIL "<<name<<": "<<ex.what()<<'\n';}
     };
     constexpr auto abandon=STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+    test("restart_requires_both_churn_and_handle_growth",[]{
+        vdd::IdleRestart idle;
+        VDD_IDLE_RESTART result{};
+        for(int i=0;i<63;i++) idle.Record(400);
+        Require(!idle.Reserve(1,1000,100,result),"too few assignments");
+        idle.Record(1000);
+        Require(!idle.Reserve(1,300,100,result),"count underflow");
+        Require(!idle.Reserve(1,591,100,result),"insufficient growth");
+        Require(!idle.Reserve(0,592,100,result),"missing owner");
+        Require(idle.Reserve(1,592,100,result),"eligible reservation denied");
+        Require(result.Assignments==64 && result.HandleGrowth==192 && result.DeadlineTick==5100,"incorrect evidence");
+        Require(idle.Reserved(5099) && !idle.Reserved(5100),"crashed caller blocked future creates");
+        Require(!idle.Reserve(1,600,5200,result),"immediate retry after expiry");
+    });
+    test("restart_reservation_has_a_single_owner",[]{
+        vdd::IdleRestart idle;
+        VDD_IDLE_RESTART result{};
+        for(int i=0;i<64;i++) idle.Record(400);
+        Require(idle.Reserve(7,700,100,result),"reservation lost");
+        Require(!idle.Cancel(8) && idle.Reserved(200),"another caller cancelled the reservation");
+        Require(idle.Cancel(7) && !idle.Reserved(200),"PnP failure blocked reconnect");
+    });
+    test("restart_rejects_monitor_and_retiring_worker",[]{
+        IndirectDeviceContext ctx;
+        VDD_IDLE_RESTART result{};
+        // Add real process handles so the pressure test would otherwise pass.
+        DWORD initial=0;
+        Require(GetProcessHandleCount(GetCurrentProcess(),&initial)!=FALSE,"cannot query process");
+        for(int i=0;i<64;i++) ctx.m_IdleRestart.Record(initial);
+        vector<Event> handles(220);
+        for(auto& h:handles) h.Attach(CreateEventW(nullptr,FALSE,FALSE,nullptr));
+        IDARG_IN_MONITORCREATE request;
+        const auto h=ctx.CreateAndArriveMonitorLocked(0,request,{1});
+        Require(h && !ctx.RequestIdleRestart(1,&result),"granted with monitor present");
+        ctx.m_Monitors.clear();
+        ctx.m_RetiringProcessors[h]=1;
+        Require(!ctx.RequestIdleRestart(1,&result),"granted while worker retiring");
+        ctx.m_RetiringProcessors.clear();
+        Require(ctx.RequestIdleRestart(1,&result) && ctx.IdleRestartReserved(),"idle reservation missing");
+        Require(ctx.RequestIdleRestart(1,nullptr) && !ctx.IdleRestartReserved(),"could not cancel");
+    });
     test("frame_event_is_owned_and_stop_is_sticky",[]{
         vdd::SwapChainSession session;
         Event frame(CreateEventW(nullptr,TRUE,TRUE,nullptr));

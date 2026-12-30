@@ -2433,6 +2433,39 @@ VOID VirtualDisplayDriverIoDeviceControl(
 
 	switch (IoControlCode)
 	{
+	case IOCTL_VDD_PREPARE_IDLE_RESTART:
+	case IOCTL_VDD_CANCEL_IDLE_RESTART:
+	{
+		auto* wrapper = WdfObjectGet_IndirectDeviceContextWrapper(Device);
+		if (!wrapper || !wrapper->pContext)
+		{
+			WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+			return;
+		}
+		const bool prepare = IoControlCode == IOCTL_VDD_PREPARE_IDLE_RESTART;
+		PVOID output = nullptr;
+		if (prepare)
+		{
+			const auto status = WdfRequestRetrieveOutputBuffer(Request, sizeof(VDD_IDLE_RESTART), &output, nullptr);
+			if (!NT_SUCCESS(status))
+			{
+				WdfRequestComplete(Request, status);
+				return;
+			}
+		}
+		const auto pid = WdfRequestGetRequestorProcessId(Request);
+		bool granted = false;
+		{
+			// A Win10 command may be acknowledged but still queued or executing.
+			std::unique_lock<std::mutex> queue(g_CommandQueueMutex, std::try_to_lock);
+			if (queue && (!prepare || (!g_CommandWorkScheduled && g_CommandQueue.empty())))
+				granted = wrapper->pContext->RequestIdleRestart(pid, static_cast<VDD_IDLE_RESTART*>(output));
+		}
+		WdfRequestCompleteWithInformation(Request, granted ? STATUS_SUCCESS : STATUS_DEVICE_BUSY,
+		                                 granted && prepare ? sizeof(VDD_IDLE_RESTART) : 0);
+		return;
+	}
+
 	case IOCTL_VDD_PING:
 	{
 		// Cheap "is the driver alive" probe used by Sunshine to decide
@@ -2486,9 +2519,18 @@ VOID VirtualDisplayDriverIoDeviceControl(
 			command.pop_back();
 		}
 
+		auto* wrapper = WdfObjectGet_IndirectDeviceContextWrapper(Device);
+		bool reserved;
 		{
 			lock_guard<mutex> queueLock(g_CommandQueueMutex);
-			g_CommandQueue.push_back({std::move(command)});
+			reserved = wrapper && wrapper->pContext && wrapper->pContext->IdleRestartReserved();
+			if (!reserved)
+				g_CommandQueue.push_back({std::move(command)});
+		}
+		if (reserved)
+		{
+			WdfRequestComplete(Request, STATUS_DEVICE_BUSY);
+			return;
 		}
 
 		// Completing first is essential on Win10: while this IddCx-owned IOCTL
@@ -4757,6 +4799,8 @@ void IndirectDeviceContext::FinishInit()
 bool IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClientGuid, float maxNits, float minNits, float maxFALL, float widthCm, float heightCm)
 {
 	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
+	if (m_IdleRestart.Reserved())
+		return false;
 
 	const MonitorCreationParams requested = {
 		pClientGuid != nullptr, pClientGuid ? *pClientGuid : GUID{},
@@ -5147,7 +5191,10 @@ bool IndirectDeviceContext::StartProcessorLocked(IDDCX_MONITOR monitor, UINT64 g
 			m_workerStopEvents[monitor] = {generation, slot.first->second->StopEvent()};
 		}
 		if (slot.first->second->Start())
+		{
+			m_IdleRestart.Assigned();
 			return true;
+		}
 	}
 	catch (...)
 	{

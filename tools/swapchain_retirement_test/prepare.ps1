@@ -29,6 +29,7 @@ Extract $driver 'bool IndirectDeviceContext::PrepareMonitorLocked(' 'IDDCX_MONIT
 Extract $driver 'bool IndirectDeviceContext::DestroyAllMonitors(' 'bool IndirectDeviceContext::RecreateMonitor(' 'batch.inc'
 Extract $driver 'bool SwapChainProcessor::Start()' 'SwapChainProcessor::~SwapChainProcessor()' 'start.inc'
 Extract $driver 'DWORD CALLBACK SwapChainProcessor::RunThread(' 'void SwapChainProcessor::RunCore()' 'worker.inc'
+Extract $header 'bool IdleRestartReserved()' 'bool HasActiveSwapChain()' 'idle.inc'
 Extract $header 'struct MonitorRegistration' 'std::map<unsigned int, MonitorCreationParams> m_MonitorCreationParams' 'registration.inc'
 Extract $driver 'IDDCX_MONITOR IndirectDeviceContext::CreateAndArriveMonitorLocked(' 'bool IndirectDeviceContext::DestroyMonitor(' 'arrival.inc'
 Extract $driver 'bool IndirectDeviceContext::DestroyMonitor(' 'bool IndirectDeviceContext::DepartMonitor(' 'destroy.inc'

@@ -15,7 +15,7 @@ $isWin10Line = $BaseRef -eq 'win10' -or
 if ($Ref -match '^refs/tags/(v.+)$') {
     $tag = $Matches[1]
     if ($isWin10Line) {
-        if ($tag -notmatch '^v0\.15\.(\d+)$') {
+        if ($tag -notmatch '^v0\.15\.(\d+)(?:-rc\.[1-9]\d*)?$') {
             throw "Win10 maintenance releases require a numeric v0.15.<patch> tag; got '$tag'."
         }
         $patch = [int] $Matches[1]

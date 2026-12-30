@@ -258,7 +258,7 @@ jobs:
   release:
     name: Create Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.ref == 'refs/tags/v0.15.12-rc.1'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -272,21 +272,21 @@ jobs:
       - name: Package release zip
         run: |
           cd driver-x64
-          zip -j ../zakovdd.zip ZakoVDD.dll ZakoVDD.inf zakovdd.cat vdd_settings.xml ZakoVDD.cer
+          zip -j -MM ../zakovdd.zip ZakoVDD.dll ZakoVDD.inf zakovdd.cat vdd_settings.xml ZakoVDD.cer
           cd ..
           ls -la zakovdd.zip
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
         with:
           files: zakovdd.zip
-          generate_release_notes: true
+          prerelease: true
+          make_latest: false
+          fail_on_unmatched_files: true
+          name: v0.15.12-rc.1 (Windows 10 x64)
+          body: |
+            Windows 10 x64 预发布驱动，基于 #54 的 0df006d，DriverVer 为 15.0.15.12。
 
-      - name: Notify Sunshine to update VDD version
-        continue-on-error: true
-        uses: peter-evans/repository-dispatch@v3
-        with:
-          token: ${{ secrets.SUNSHINE_DISPATCH_TOKEN }}
-          repository: qiin2333/foundation-sunshine
-          event-type: driver-release
-          client-payload: '{"component": "vdd-win10", "version": "${{ github.ref_name }}"}'
+            修复虚拟显示器移除和重建时的过期交换链回调，缩短多屏移除时的回调等待，并处理旧显示器替换和工作线程启动失败。建议测试正常断开、快速重连和切换不同 HDR 亮度的客户端。
+
+            此包用于手动测试，尚未完成实际串流验证。

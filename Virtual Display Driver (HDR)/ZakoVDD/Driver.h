@@ -17,7 +17,6 @@
 #include <tuple>
 #include <string>
 #include <map>
-#include <set>
 #include <mutex>
 #include <atomic>
 #include <condition_variable>
@@ -114,16 +113,16 @@ namespace Microsoft
             void CreateMonitor(unsigned int index, const GUID* pClientGuid = nullptr, float maxNits = 1000.0f, float minNits = 0.0001f, float maxFALL = 0.0f, float widthCm = 0.0f, float heightCm = 0.0f);
             bool DestroyMonitor(unsigned int index);
 
-            void AssignSwapChain(IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
-            void UnassignSwapChain(IDDCX_MONITOR Monitor);
+            NTSTATUS AssignSwapChain(IDDCX_MONITOR Monitor, UINT64 generation, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
+            void UnassignSwapChain(IDDCX_MONITOR Monitor, UINT64 generation);
             void CommitModes(const IDARG_IN_COMMITMODES* pInArgs);
             void CommitModes2(const IDARG_IN_COMMITMODES2* pInArgs);
-            void UpdateMonitorHdrMetadata(IDDCX_MONITOR Monitor, bool isHdr, float maxNits, float minNits, float maxFALL);
+            void UpdateMonitorHdrMetadata(IDDCX_MONITOR Monitor, UINT64 generation, bool isHdr, float maxNits, float minNits, float maxFALL);
 
             // Helper methods for driver reload
-            bool HasActiveSwapChain() const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return !m_ProcessingThreads.empty(); }
-            bool HasActiveMonitor() const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return !m_Monitors.empty(); }
-            bool HasMonitor(unsigned int index) const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return m_Monitors.count(index) > 0; }
+            bool HasActiveSwapChain() const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return !m_ProcessingThreads.empty(); }
+            bool HasActiveMonitor() const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return !m_Monitors.empty(); }
+            bool HasMonitor(unsigned int index) const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return m_Monitors.count(index) > 0; }
             void UnassignAllSwapChains();
             bool DestroyAllMonitors();
 
@@ -212,17 +211,32 @@ namespace Microsoft
             // returned by IddCxAdapterInitAsync must not host monitors until
             // EvtIddCxAdapterInitFinished reports success.
             std::atomic_bool m_AdapterReady{false};
-            // Protects m_Monitors, m_MonitorCreationParams, m_ArrivedMonitors,
-            // m_ProcessingThreads and m_MouseEvents
-            mutable std::recursive_mutex m_monitorsMutex;
-            std::map<unsigned int, IDDCX_MONITOR> m_Monitors;
-            std::map<unsigned int, GUID> m_MonitorGuids; // Maps index to client GUID for EDID cleanup
+            // A callback can outlive a departure and a new monitor at the same
+            // connector can reuse the WDF handle. Copy the generation from the
+            // monitor's WDF context at callback entry, before taking the lock.
+            struct MonitorRegistration
+            {
+                IDDCX_MONITOR handle;
+                UINT64 generation;
+                bool arrived;
+                std::vector<BYTE> edid;
+            };
+            using MonitorMap = std::map<unsigned int, MonitorRegistration>;
+            std::unique_lock<std::recursive_timed_mutex> LockForMonitorCallback(UINT64 generation);
+            MonitorMap::const_iterator FindActiveMonitorLocked(IDDCX_MONITOR monitor, UINT64 generation) const;
+            IDDCX_MONITOR CreateAndArriveMonitorLocked(unsigned int index, IDARG_IN_MONITORCREATE& create, std::vector<BYTE> edid);
+            bool DepartMonitorLocked(unsigned int index, IDDCX_MONITOR hMonitor);
+            void CleanupDepartedMonitorLocked(unsigned int index, IDDCX_MONITOR hMonitor);
+            void StartSwapChainLocked(unsigned int monitorIndex, IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
+
+            // Protects monitor registrations, creation parameters, processors and cursor events.
+            mutable std::recursive_timed_mutex m_monitorsMutex;
+            UINT64 m_NextMonitorGeneration = 0;
+            // Destructions are serialized. Once detached, the worker belongs
+            // to DestroyMonitor and neither callback must wait for departure.
+            std::atomic<UINT64> m_DepartingGeneration{0};
+            MonitorMap m_Monitors;
             std::map<unsigned int, MonitorCreationParams> m_MonitorCreationParams;
-            // Indices whose IddCxMonitorArrival succeeded. A monitor handle
-            // exists in m_Monitors from IddCxMonitorCreate onwards, including
-            // when the subsequent arrival fails, so handle presence alone does
-            // not mean the OS ever saw the monitor.
-            std::set<unsigned int> m_ArrivedMonitors;
 
             std::map<IDDCX_MONITOR, DISPLAYCONFIG_VIDEO_SIGNAL_INFO> m_CommittedTargetModes;
             std::map<IDDCX_MONITOR, std::unique_ptr<SwapChainProcessor>> m_ProcessingThreads;

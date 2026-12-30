@@ -15,5 +15,10 @@ function Extract([string]$path, [string]$start, [string]$end, [string]$output) {
 }
 
 $driver = 'Virtual Display Driver (HDR)/ZakoVDD/Driver.cpp'
+$header = 'Virtual Display Driver (HDR)/ZakoVDD/Driver.h'
+Extract $header 'struct MonitorRegistration' 'std::map<unsigned int, MonitorCreationParams> m_MonitorCreationParams' 'registration.inc'
+Extract $driver 'IDDCX_MONITOR IndirectDeviceContext::CreateAndArriveMonitorLocked(' 'bool IndirectDeviceContext::DestroyMonitor(' 'arrival.inc'
+Extract $driver 'bool IndirectDeviceContext::DestroyMonitor(' 'bool IndirectDeviceContext::DepartMonitorLocked(' 'destroy.inc'
+Extract $driver 'std::unique_lock<std::recursive_timed_mutex> IndirectDeviceContext::LockForMonitorCallback(' 'void IndirectDeviceContext::StartSwapChainLocked(' 'assign.inc'
 Extract $driver 'SwapChainProcessor::~SwapChainProcessor()' 'void SwapChainProcessor::PublishModeMetadata(' 'stop.inc'
 Extract $driver 'void IndirectDeviceContext::UnassignSwapChain(' 'bool IndirectDeviceContext::DestroyAllMonitors(' 'retirement.inc'

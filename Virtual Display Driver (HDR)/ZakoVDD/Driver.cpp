@@ -293,31 +293,6 @@ static void ApplyEdidProfileSetting(const std::wstring& settingValue)
 
 vector<unsigned char> Microsoft::IndirectDisp::IndirectDeviceContext::s_KnownMonitorEdid; // Changed to support static vector
 
-// Custom comparator for GUID to use in map
-struct GuidComparator
-{
-	bool operator()(const GUID &lhs, const GUID &rhs) const
-	{
-		if (lhs.Data1 != rhs.Data1)
-			return lhs.Data1 < rhs.Data1;
-		if (lhs.Data2 != rhs.Data2)
-			return lhs.Data2 < rhs.Data2;
-		if (lhs.Data3 != rhs.Data3)
-			return lhs.Data3 < rhs.Data3;
-		for (int i = 0; i < 8; i++)
-		{
-			if (lhs.Data4[i] != rhs.Data4[i])
-				return lhs.Data4[i] < rhs.Data4[i];
-		}
-		return false; // Equal
-	}
-};
-
-// Static map to store EDID copies for each client GUID to ensure data persistence
-// Key: GUID, Value: EDID data
-static map<GUID, vector<BYTE>, GuidComparator> s_ClientGuidEdidMap;
-static mutex s_EdidMapMutex;
-
 // Structure to store HDR luminance settings per monitor
 struct MonitorHdrSettings
 {
@@ -334,6 +309,7 @@ static mutex s_HdrSettingsMutex;
 struct IndirectDeviceContextWrapper
 {
 	IndirectDeviceContext *pContext;
+	UINT64 monitorGeneration; // Immutable for the lifetime of a monitor object.
 
 	void Cleanup()
 	{
@@ -1985,12 +1961,15 @@ void DispatchVddCommandBuffer(HANDLE hPipeForResponse, wchar_t *buffer)
 
 				try
 				{
-					pContext->pContext->DestroyAllMonitors();
+					const bool destroyed = pContext->pContext->DestroyAllMonitors();
 
 					vddlog("d", "Allowing system to stabilize after monitor destruction");
 					Sleep(100);
 
-					vddlog("i", "All monitors destroyed successfully");
+					if (destroyed)
+						vddlog("i", "All monitors destroyed successfully");
+					else
+						vddlog("w", "One or more monitors retained after failed departure");
 				}
 				catch (const std::exception &e)
 				{
@@ -4683,28 +4662,12 @@ IndirectDeviceContext::~IndirectDeviceContext()
 	m_MouseEvents.clear();
 	vddlog("d", "Hardware cursor event handles cleaned up in destructor");
 
-	// Clean up all monitors
-	for (auto &pair : m_Monitors)
+	// Device cleanup already attempted departure. Arrived monitors still
+	// belong to IddCx if departure failed; parent teardown releases them.
 	{
-		try
-		{
-			if (pair.second != nullptr)
-			{
-				vddlog("d", ("Cleaning up monitor " + std::to_string(pair.first) + " in destructor").c_str());
-				// Do not call IddCxMonitorDeparture, as this may not be safe in the destructor
-				WdfObjectDelete(pair.second);
-			}
-		}
-		catch (const std::exception &e)
-		{
-			stringstream errorStream;
-			errorStream << "Exception while cleaning monitor in destructor: " << e.what();
-			vddlog("e", errorStream.str().c_str());
-		}
-		catch (...)
-		{
-			vddlog("e", "Unknown exception while cleaning monitor in destructor");
-		}
+		lock_guard<mutex> hdrLock(s_HdrSettingsMutex);
+		for (const auto &entry : m_Monitors)
+			s_MonitorHdrSettingsMap.erase(entry.second.handle);
 	}
 	m_Monitors.clear();
 
@@ -4922,7 +4885,7 @@ void IndirectDeviceContext::FinishInit()
 
 void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClientGuid, float maxNits, float minNits, float maxFALL, float widthCm, float heightCm)
 {
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
 
 	wstring logMessage = L"Creating Monitor: " + to_wstring(index + 1);
 	string narrowLogMessage = WStringToString(logMessage);
@@ -4973,103 +4936,21 @@ void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClien
 		freeSyncMaxHz = static_cast<BYTE>(rounded);
 	}
 
-	// Get or create EDID for this client GUID
-	// Use static storage to ensure EDID data persists for the lifetime of the monitor
-	vector<BYTE> *pMonitorEdid = nullptr;
-	if (pClientGuid != nullptr)
+	// Keep each connector's description alive until departure, even if
+	// another monitor is created with the same client GUID.
+	auto edid = s_KnownMonitorEdid;
+	if (edid.size() < 128 || edid.size() > UINT_MAX)
 	{
-		lock_guard<mutex> edidLock(s_EdidMapMutex);
-		auto it = s_ClientGuidEdidMap.find(*pClientGuid);
-		if (it != s_ClientGuidEdidMap.end())
-		{
-			// Use existing EDID for this GUID
-			pMonitorEdid = &it->second;
-			stringstream ss;
-			ss << "Using existing EDID for client GUID (monitor " << (index + 1) << ")";
-			vddlog("d", ss.str().c_str());
-
-			// Update HDR metadata in EDID with new luminance values
-			updateEdidHdrMetadata(*pMonitorEdid, maxNits, minNits, maxFALL);
-
-			// Update FreeSync VSDB rate range to match current mode list
-			updateEdidFreeSyncRange(*pMonitorEdid, freeSyncMinHz, freeSyncMaxHz);
-
-			// Update physical size in EDID if provided
-			if (widthCm > 0 || heightCm > 0)
-			{
-				updateEdidPhysicalSize(*pMonitorEdid, widthCm, heightCm);
-			}
-
-			// Recalculate checksum after modifying EDID
-			BYTE checksum = calculateChecksum(*pMonitorEdid);
-			(*pMonitorEdid)[127] = checksum;
-		}
-		else
-		{
-			// Create new EDID copy and modify serial number based on client GUID
-			// Same GUID will always produce the same serial number
-			s_ClientGuidEdidMap[*pClientGuid] = s_KnownMonitorEdid;
-			pMonitorEdid = &s_ClientGuidEdidMap[*pClientGuid];
-			modifyEdidSerialNumber(*pMonitorEdid, *pClientGuid);
-
-			// Update HDR metadata in EDID with luminance values
-			updateEdidHdrMetadata(*pMonitorEdid, maxNits, minNits, maxFALL);
-
-			// Update FreeSync VSDB rate range to match current mode list
-			updateEdidFreeSyncRange(*pMonitorEdid, freeSyncMinHz, freeSyncMaxHz);
-
-			// Update physical size in EDID if provided
-			if (widthCm > 0 || heightCm > 0)
-			{
-				updateEdidPhysicalSize(*pMonitorEdid, widthCm, heightCm);
-			}
-
-			// Recalculate checksum after modifying EDID
-			BYTE checksum = calculateChecksum(*pMonitorEdid);
-			(*pMonitorEdid)[127] = checksum;
-
-			stringstream ss;
-			ss << "Created new EDID with serial number based on client GUID for monitor " << (index + 1);
-			vddlog("d", ss.str().c_str());
-		}
+		vddlog("e", "Invalid monitor EDID size");
+		return;
 	}
-	else
-	{
-		// No client GUID, create a temporary copy to update HDR metadata
-		// Note: For monitors without GUID, we update the shared EDID
-		// This might affect other monitors using the same EDID
-		updateEdidHdrMetadata(s_KnownMonitorEdid, maxNits, minNits, maxFALL);
-
-		// Update FreeSync VSDB rate range to match current mode list
-		updateEdidFreeSyncRange(s_KnownMonitorEdid, freeSyncMinHz, freeSyncMaxHz);
-
-		// Update physical size in EDID if provided
-		if (widthCm > 0 || heightCm > 0)
-		{
-			updateEdidPhysicalSize(s_KnownMonitorEdid, widthCm, heightCm);
-		}
-
-		// Recalculate checksum after modifying EDID
-		BYTE checksum = calculateChecksum(s_KnownMonitorEdid);
-		s_KnownMonitorEdid[127] = checksum;
-
-		pMonitorEdid = &s_KnownMonitorEdid;
-	}
-
-	// Track GUID for cleanup in DestroyMonitor
-	if (pClientGuid != nullptr)
-	{
-		m_MonitorGuids[index] = *pClientGuid;
-	}
-	else
-	{
-		m_MonitorGuids.erase(index);
-	}
-
-	// From here on this index is being rebuilt, so any arrival recorded for a
-	// previous incarnation no longer applies. Re-set only once the OS has
-	// actually accepted the new arrival below.
-	m_ArrivedMonitors.erase(index);
+	if (pClientGuid)
+		modifyEdidSerialNumber(edid, *pClientGuid);
+	updateEdidHdrMetadata(edid, maxNits, minNits, maxFALL);
+	updateEdidFreeSyncRange(edid, freeSyncMinHz, freeSyncMaxHz);
+	if (widthCm > 0 || heightCm > 0)
+		updateEdidPhysicalSize(edid, widthCm, heightCm);
+	edid[127] = calculateChecksum(edid);
 
 	IDDCX_MONITOR_INFO MonitorInfo = {};
 	ZAKO_IDDCX_STRUCT_INIT(MonitorInfo, IDDCX_MONITOR_INFO);
@@ -5077,21 +4958,8 @@ void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClien
 	MonitorInfo.ConnectorIndex = index;
 	MonitorInfo.MonitorDescription.Size = sizeof(MonitorInfo.MonitorDescription);
 	MonitorInfo.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
-	// MonitorInfo.MonitorDescription.DataSize = sizeof(s_KnownMonitorEdid);        can no longer use size of as converted to vector
-	if (pMonitorEdid->size() > UINT_MAX)
-	{
-		vddlog("e", "Edid size passes UINT_Max, escape to prevent loading borked display");
-	}
-	else
-	{
-		MonitorInfo.MonitorDescription.DataSize = static_cast<UINT>(pMonitorEdid->size());
-	}
-	// MonitorInfo.MonitorDescription.pData = const_cast<BYTE*>(s_KnownMonitorEdid);
-	//  Changed from using const_cast to data() to safely access the EDID data.
-	//  This improves type safety and code readability, as it eliminates the need for casting
-	//  and ensures we are directly working with the underlying container of known monitor EDID data.
-	//  Use the monitor-specific EDID (either shared or client-specific)
-	MonitorInfo.MonitorDescription.pData = pMonitorEdid->data();
+	MonitorInfo.MonitorDescription.DataSize = static_cast<UINT>(edid.size());
+	MonitorInfo.MonitorDescription.pData = edid.data();
 
 	// ==============================
 	// TODO: The monitor's container ID should be distinct from "this" device's container ID if the monitor is not
@@ -5120,192 +4988,172 @@ void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClien
 	MonitorCreate.pMonitorInfo = &MonitorInfo;
 
 	// Create a monitor object with the specified monitor descriptor
-	IDARG_OUT_MONITORCREATE MonitorCreateOut;
-	NTSTATUS Status = IddCxMonitorCreate(m_Adapter, &MonitorCreate, &MonitorCreateOut);
-	if (NT_SUCCESS(Status))
+	const auto newMonitor = CreateAndArriveMonitorLocked(index, MonitorCreate, std::move(edid));
+	if (!newMonitor)
+		return;
+
+	// Remember exactly how this monitor was built so RecreateMonitor can
+	// replay the same arrival when the monitor description has to be
+	// republished (see RefreshMonitorModes).
+	m_MonitorCreationParams[index] = {
+		pClientGuid != nullptr,
+		pClientGuid != nullptr ? *pClientGuid : GUID{},
+		maxNits,
+		minNits,
+		maxFALL,
+		widthCm,
+		heightCm};
+
+	// Store HDR luminance settings for this monitor
 	{
-		vddlog("d", "Monitor created successfully.");
-		IDDCX_MONITOR newMonitor = MonitorCreateOut.MonitorObject;
+		lock_guard<mutex> hdrLock(s_HdrSettingsMutex);
+		MonitorHdrSettings hdrSettings;
+		hdrSettings.isHdr = false;
+		hdrSettings.maxNits = maxNits;
+		hdrSettings.minNits = minNits;
+		hdrSettings.maxFALL = maxFALL;
+		s_MonitorHdrSettingsMap[newMonitor] = hdrSettings;
 
-		if (newMonitor == nullptr)
-		{
-			vddlog("e", "Invalid monitor handle");
-			return;
-		}
-
-		// Store in monitors map
-		m_Monitors[index] = newMonitor;
-
-		// Remember exactly how this monitor was built so RecreateMonitor can
-		// replay the same arrival when the monitor description has to be
-		// republished (see RefreshMonitorModes).
-		m_MonitorCreationParams[index] = {
-			pClientGuid != nullptr,
-			pClientGuid != nullptr ? *pClientGuid : GUID{},
-			maxNits,
-			minNits,
-			maxFALL,
-			widthCm,
-			heightCm};
-
-		// Store HDR luminance settings for this monitor
-		{
-			lock_guard<mutex> hdrLock(s_HdrSettingsMutex);
-			MonitorHdrSettings hdrSettings;
-			hdrSettings.isHdr = false;
-			hdrSettings.maxNits = maxNits;
-			hdrSettings.minNits = minNits;
-			hdrSettings.maxFALL = maxFALL;
-			s_MonitorHdrSettingsMap[newMonitor] = hdrSettings;
-
-			stringstream ss;
-			ss << "Stored HDR settings for monitor " << (index + 1)
-			   << " - IsHdr: false, MaxNits: " << maxNits
-			   << ", MinNits: " << minNits
-			   << ", MaxFALL: " << maxFALL;
-			vddlog("d", ss.str().c_str());
-		}
-
-		// Associate the monitor with this device context
-		auto *pContext = WdfObjectGet_IndirectDeviceContextWrapper(MonitorCreateOut.MonitorObject);
-		pContext->pContext = this;
-
-		// Tell the OS that the monitor has been plugged in
-		IDARG_OUT_MONITORARRIVAL ArrivalOut;
-		Status = IddCxMonitorArrival(newMonitor, &ArrivalOut);
-		if (NT_SUCCESS(Status))
-		{
-			m_ArrivedMonitors.insert(index);
-			vddlog("d", "Monitor arrival successfully reported.");
-		}
-		else
-		{
-			stringstream ss;
-			ss << "Failed to report monitor arrival. Status: " << Status;
-			vddlog("e", ss.str().c_str());
-		}
-	}
-	else
-	{
 		stringstream ss;
-		ss << "Failed to create monitor. Status: " << Status;
-		vddlog("e", ss.str().c_str());
+		ss << "Stored HDR settings for monitor " << (index + 1)
+		   << " - IsHdr: false, MaxNits: " << maxNits
+		   << ", MinNits: " << minNits
+		   << ", MaxFALL: " << maxFALL;
+		vddlog("d", ss.str().c_str());
 	}
+	vddlog("d", "Monitor arrival successfully reported.");
+}
+
+IDDCX_MONITOR IndirectDeviceContext::CreateAndArriveMonitorLocked(unsigned int index, IDARG_IN_MONITORCREATE &create, std::vector<BYTE> edid)
+{
+	// A duplicate command can follow a failed departure. Never overwrite the
+	// original handle or its EDID. Allocate the registration before taking
+	// ownership of a WDF object.
+	auto inserted = m_Monitors.emplace(index, MonitorRegistration{nullptr, ++m_NextMonitorGeneration, false, std::move(edid)});
+	if (!inserted.second)
+	{
+		vddlog("d", "Ignoring duplicate monitor creation");
+		return nullptr;
+	}
+
+	auto &registration = inserted.first->second;
+	IDARG_OUT_MONITORCREATE created = {};
+	NTSTATUS status;
+	try
+	{
+		status = IddCxMonitorCreate(m_Adapter, &create, &created);
+		if (NT_SUCCESS(status) && created.MonitorObject)
+		{
+			registration.handle = created.MonitorObject;
+			auto *context = WdfObjectGet_IndirectDeviceContextWrapper(registration.handle);
+			context->pContext = this;
+			context->monitorGeneration = registration.generation;
+			IDARG_OUT_MONITORARRIVAL arrival = {};
+			status = IddCxMonitorArrival(registration.handle, &arrival);
+			if (NT_SUCCESS(status))
+			{
+				registration.arrived = true;
+				return registration.handle;
+			}
+		}
+	}
+	catch (...)
+	{
+		if (registration.handle)
+			WdfObjectDelete(registration.handle);
+		m_Monitors.erase(inserted.first);
+		throw;
+	}
+
+	// Arrival failed before IddCx took ownership. There is no departure to
+	// report for this object. Release it while the EDID is still alive.
+	const bool failedArrival = registration.handle != nullptr;
+	if (failedArrival)
+		WdfObjectDelete(registration.handle);
+	m_Monitors.erase(inserted.first);
+	stringstream error;
+	error << (failedArrival ? "Failed to report monitor arrival" : "Failed to create monitor")
+	      << " (index " << index << ", status 0x" << hex << status << ")";
+	vddlog("e", error.str().c_str());
+	return nullptr;
 }
 
 bool IndirectDeviceContext::DestroyMonitor(unsigned int index)
 {
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
 
 	auto monIt = m_Monitors.find(index);
-	if (monIt == m_Monitors.end() || monIt->second == nullptr)
+	if (monIt == m_Monitors.end())
 	{
+		m_MonitorCreationParams.erase(index);
 		stringstream ws;
 		ws << "Monitor handle for index " << index << " is already null or not found";
 		vddlog("w", ws.str().c_str());
 		return true;
 	}
 
-	IDDCX_MONITOR hMonitor = monIt->second;
-
-	stringstream logStream;
-	logStream << "Destroying monitor (Index: " << index << ")";
-	vddlog("d", logStream.str().c_str());
-
+	// The recursive mutex permits an inline callback from IddCx. Close
+	// admission before stopping any worker, and roll it back on failure.
+	auto &registration = monIt->second;
+	if (!registration.arrived)
+		return false;
+	registration.arrived = false;
+	const auto hMonitor = registration.handle;
+	bool departed = false;
 	try
 	{
-		// Join processors whose bounded stop expired in an earlier callback and
-		// have exited since. Without blocking: a worker for another monitor that
-		// is still busy must not delay this monitor's destruction.
-		ReapRetiredProcessors(0);
-
-		// Nothing may call into IddCx for this monitor once it departs, so its
-		// worker must be gone before IddCxMonitorDeparture. A worker can only be
-		// stuck behind an IddCx callback for this monitor, and that callback
-		// needs m_monitorsMutex, which this thread holds. Waiting without a bound
-		// would therefore deadlock both; give up instead and keep the monitor for
-		// a later retry, like a failed departure below.
-		if (!WaitForProcessorRetirement(hMonitor, DestroyJoinTimeoutMs) ||
-		    !RetireProcessor(DetachProcessorLocked(hMonitor), hMonitor, DestroyJoinTimeoutMs))
+		// Drain earlier retirements before taking over the active worker.
+		// Only then is it safe for Unassign to return without detaching it.
+		if (WaitForProcessorRetirement(hMonitor, DestroyJoinTimeoutMs))
 		{
-			stringstream errorStream;
-			errorStream << "Swap-chain worker for monitor index " << index
-			            << " is still stopping; retaining monitor for a later retry";
-			vddlog("e", errorStream.str().c_str());
-			return false;
+			auto worker = DetachProcessorLocked(hMonitor);
+			m_DepartingGeneration.store(registration.generation);
+			if (RetireProcessor(std::move(worker), hMonitor, DestroyJoinTimeoutMs))
+				departed = DepartMonitorLocked(index, hMonitor);
 		}
-
-		// Close the hardware cursor event before departure.
-		{
-			auto meIt = m_MouseEvents.find(hMonitor);
-			if (meIt != m_MouseEvents.end())
-			{
-				if (meIt->second != nullptr)
-				{
-					vddlog("d", "Cleaning up hardware cursor event handle");
-					CloseHandle(meIt->second);
-				}
-				m_MouseEvents.erase(meIt);
-				vddlog("d", "Hardware cursor event handle cleaned up");
-			}
-		}
-
-		// Wait for the quiesced resources to stabilize.
-		Sleep(300);
-
-		// Report monitor departure to the system with bounded retries.
-		NTSTATUS Status = STATUS_UNSUCCESSFUL;
-		{
-			vddlog("d", "Reporting monitor departure to system");
-			int retryCount = 0;
-			const int maxRetries = 3;
-
-			while (retryCount < maxRetries)
-			{
-				Status = IddCxMonitorDeparture(hMonitor);
-				if (NT_SUCCESS(Status))
-				{
-					vddlog("d", "Successfully reported monitor departure");
-					break;
-				}
-				else
-				{
-					retryCount++;
-					stringstream errorStream;
-					errorStream << "Failed to report monitor departure attempt " << retryCount
-								<< "/" << maxRetries << ". Status: 0x" << hex << Status;
-					vddlog("w", errorStream.str().c_str());
-
-					if (retryCount < maxRetries)
-					{
-						Sleep(100); // Wait before retry
-					}
-				}
-			}
-		}
-
-		if (!NT_SUCCESS(Status))
-		{
-			// Keep the monitor registered so a later request can retry departure.
-			// An arrived IDDCX_MONITOR must not be deleted directly.
-			vddlog("e", "All monitor departure attempts failed; retaining monitor for a later retry");
-			return false;
-		}
-	}
-	catch (const std::exception &e)
-	{
-		stringstream errorStream;
-		errorStream << "Exception during monitor destruction (Index: " << index
-					<< "); retaining monitor for a later retry: " << e.what();
-		vddlog("e", errorStream.str().c_str());
-		return false;
 	}
 	catch (...)
 	{
-		vddlog("e", "Unknown exception during monitor destruction; retaining monitor for a later retry");
+		vddlog("e", "Exception while stopping a monitor");
+	}
+	m_DepartingGeneration.store(0);
+	if (!departed)
+	{
+		registration.arrived = true;
+		vddlog("w", "Monitor departure incomplete; retaining monitor for a later retry");
 		return false;
 	}
+	// From this point no cleanup failure can make the old handle live again.
+	m_Monitors.erase(monIt);
+	ReleaseCursorEventLocked(hMonitor, true);
+	CleanupDepartedMonitorLocked(index, hMonitor);
+	return true;
+}
 
+bool IndirectDeviceContext::DepartMonitorLocked(unsigned int index, IDDCX_MONITOR hMonitor)
+{
+	// Keep the existing stabilization delay and bounded retries. No worker
+	// can be attached during this interval.
+	Sleep(300);
+	constexpr int maxRetries = 3;
+	for (int attempt = 1; attempt <= maxRetries; ++attempt)
+	{
+		const NTSTATUS status = IddCxMonitorDeparture(hMonitor);
+		if (NT_SUCCESS(status))
+			return true;
+
+		stringstream errorStream;
+		errorStream << "Monitor " << index << " departure failed on attempt " << attempt
+		            << "/" << maxRetries << ". Status: 0x" << hex << status;
+		vddlog("w", errorStream.str().c_str());
+		if (attempt < maxRetries)
+			Sleep(100);
+	}
+	return false;
+}
+
+void IndirectDeviceContext::CleanupDepartedMonitorLocked(unsigned int index, IDDCX_MONITOR hMonitor)
+{
 	// IddCxMonitorDeparture has destroyed the IDDCX_MONITOR. It is now safe to
 	// discard all bookkeeping keyed by the former handle.
 	{
@@ -5318,31 +5166,53 @@ bool IndirectDeviceContext::DestroyMonitor(unsigned int index)
 
 	m_CommittedTargetModes.erase(hMonitor);
 
-	{
-		auto guidIt = m_MonitorGuids.find(index);
-		if (guidIt != m_MonitorGuids.end())
-		{
-			lock_guard<mutex> edidLock(s_EdidMapMutex);
-			s_ClientGuidEdidMap.erase(guidIt->second);
-			m_MonitorGuids.erase(guidIt);
-			vddlog("d", "Cleaned up EDID cache for monitor client GUID");
-		}
-	}
-
-	m_Monitors.erase(monIt);
 	m_MonitorCreationParams.erase(index);
-	m_ArrivedMonitors.erase(index);
 
-	logStream.str("");
+	stringstream logStream;
 	logStream << "Monitor departed successfully (Index: " << index << ")";
 	vddlog("i", logStream.str().c_str());
-	return true;
 }
 
-void IndirectDeviceContext::AssignSwapChain(IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent)
+std::unique_lock<std::recursive_timed_mutex> IndirectDeviceContext::LockForMonitorCallback(UINT64 generation)
 {
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	// The callback may already be waiting when teardown starts. Recheck
+	// between short waits so IddCx can finish that same monitor's departure.
+	// Contention with ordinary work or another monitor is not a rejection.
+	std::unique_lock<std::recursive_timed_mutex> lock(m_monitorsMutex, std::defer_lock);
+	while (m_DepartingGeneration.load() != generation)
+	{
+		if (lock.try_lock_for(std::chrono::milliseconds(RetirementReapSliceMs)))
+			break;
+	}
+	return lock;
+}
 
+IndirectDeviceContext::MonitorMap::const_iterator IndirectDeviceContext::FindActiveMonitorLocked(IDDCX_MONITOR monitor, UINT64 generation) const
+{
+	return std::find_if(m_Monitors.begin(), m_Monitors.end(), [=](const auto &entry)
+	{
+		const auto &registration = entry.second;
+		return registration.arrived && registration.handle == monitor && registration.generation == generation;
+	});
+}
+
+NTSTATUS IndirectDeviceContext::AssignSwapChain(IDDCX_MONITOR Monitor, UINT64 generation, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent)
+{
+	// Only STATUS_SUCCESS transfers ownership. Do not touch or delete a
+	// swap chain delivered for an obsolete monitor.
+	auto lock = LockForMonitorCallback(generation);
+	if (!lock)
+		return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+	const auto monitor = FindActiveMonitorLocked(Monitor, generation);
+	if (monitor == m_Monitors.end())
+		return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+
+	StartSwapChainLocked(monitor->first, Monitor, SwapChain, RenderAdapter, NewFrameEvent);
+	return STATUS_SUCCESS;
+}
+
+void IndirectDeviceContext::StartSwapChainLocked(unsigned int monitorIndex, IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent)
+{
 	// The previous processor is stopped with a bound, see the join timeouts in
 	// Driver.h. One that is still busy stays in the retirement list, so the
 	// cursor event it was set up with stays open and the cursor is not set up
@@ -5363,17 +5233,6 @@ void IndirectDeviceContext::AssignSwapChain(IDDCX_MONITOR Monitor, IDDCX_SWAPCHA
 	else
 	{
 		vddlog("d", "Creating a new swap-chain processing thread.");
-
-		// Reverse-look up monitor index for the VDD->Sunshine frame exporter.
-		unsigned int monitorIndex = 0xFFFFFFFFu;
-		for (const auto &kv : m_Monitors)
-		{
-			if (kv.second == Monitor)
-			{
-				monitorIndex = kv.first;
-				break;
-			}
-		}
 
 		// If a previous processor for this monitor is still retiring, skip creating
 		// SharedFrameExporter so it does not collide on Global\ZakoVDD_Frame_<index>.
@@ -5461,7 +5320,7 @@ void IndirectDeviceContext::CommitModes(const IDARG_IN_COMMITMODES* pInArgs)
 		return;
 	}
 
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
 	for (UINT i = 0; i < pInArgs->PathCount; ++i)
 	{
 		const auto& path = pInArgs->pPaths[i];
@@ -5494,7 +5353,7 @@ void IndirectDeviceContext::CommitModes2(const IDARG_IN_COMMITMODES2* pInArgs)
 		return;
 	}
 
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
 	for (UINT i = 0; i < pInArgs->PathCount; ++i)
 	{
 		const auto& path = pInArgs->pPaths[i];
@@ -5520,9 +5379,11 @@ void IndirectDeviceContext::CommitModes2(const IDARG_IN_COMMITMODES2* pInArgs)
 	}
 }
 
-void IndirectDeviceContext::UpdateMonitorHdrMetadata(IDDCX_MONITOR Monitor, bool isHdr, float maxNits, float minNits, float maxFALL)
+void IndirectDeviceContext::UpdateMonitorHdrMetadata(IDDCX_MONITOR Monitor, UINT64 generation, bool isHdr, float maxNits, float minNits, float maxFALL)
 {
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	auto lock = LockForMonitorCallback(generation);
+	if (!lock || FindActiveMonitorLocked(Monitor, generation) == m_Monitors.end())
+		return;
 
 	{
 		lock_guard<mutex> hdrLock(s_HdrSettingsMutex);
@@ -5540,11 +5401,13 @@ void IndirectDeviceContext::UpdateMonitorHdrMetadata(IDDCX_MONITOR Monitor, bool
 	}
 }
 
-void IndirectDeviceContext::UnassignSwapChain(IDDCX_MONITOR Monitor)
+void IndirectDeviceContext::UnassignSwapChain(IDDCX_MONITOR Monitor, UINT64 generation)
 {
 	std::unique_ptr<SwapChainProcessor> processingThread;
 	{
-		std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+		auto lock = LockForMonitorCallback(generation);
+		if (!lock || FindActiveMonitorLocked(Monitor, generation) == m_Monitors.end())
+			return;
 		vddlog("i", "Unassigning Swapchain. Processing will be stopped.");
 		processingThread = DetachProcessorLocked(Monitor);
 		if (!processingThread)
@@ -5565,7 +5428,7 @@ void IndirectDeviceContext::UnassignAllSwapChains()
 {
 	vector<pair<IDDCX_MONITOR, unique_ptr<SwapChainProcessor>>> processingThreads;
 	{
-		std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+		std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
 
 		vddlog("i", "Unassigning all SwapChains.");
 		vector<IDDCX_MONITOR> monitors;
@@ -5776,7 +5639,7 @@ bool IndirectDeviceContext::ReleaseCursorEventLocked(IDDCX_MONITOR Monitor, bool
 
 bool IndirectDeviceContext::DestroyAllMonitors()
 {
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
 
 	vddlog("i", "Destroying all monitors.");
 	bool allDestroyed = true;
@@ -5785,6 +5648,13 @@ bool IndirectDeviceContext::DestroyAllMonitors()
 	for (const auto &pair : m_Monitors)
 	{
 		indices.push_back(pair.first);
+	}
+	// A failed recreation keeps its parameters for SETMODES. Explicit
+	// destroy cancels those retries even when no monitor is attached.
+	for (const auto &pair : m_MonitorCreationParams)
+	{
+		if (!m_Monitors.count(pair.first))
+			indices.push_back(pair.first);
 	}
 	for (unsigned int idx : indices)
 	{
@@ -5802,7 +5672,7 @@ bool IndirectDeviceContext::DestroyAllMonitors()
 
 bool IndirectDeviceContext::RecreateMonitor(unsigned int index)
 {
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
 
 	auto paramsIt = m_MonitorCreationParams.find(index);
 	if (paramsIt == m_MonitorCreationParams.end())
@@ -5841,10 +5711,8 @@ bool IndirectDeviceContext::RecreateMonitor(unsigned int index)
 		params.widthCm,
 		params.heightCm);
 
-	// A handle in m_Monitors only means IddCxMonitorCreate succeeded; the
-	// arrival that follows can still fail, and that is precisely the case this
-	// whole path exists to repair. Judge success on the arrival instead.
-	const bool recreated = m_ArrivedMonitors.count(index) > 0;
+	const auto recreatedMonitor = m_Monitors.find(index);
+	const bool recreated = recreatedMonitor != m_Monitors.end() && recreatedMonitor->second.arrived;
 	if (!recreated)
 	{
 		// Preserve the parameters so a later forced refresh can retry this
@@ -5887,7 +5755,7 @@ int IndirectDeviceContext::RefreshMonitorModes(bool refreshMonitorDescription)
 	}
 
 	int refreshed = 0;
-	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
+	std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex);
 
 	if (refreshMonitorDescription)
 	{
@@ -5944,7 +5812,7 @@ int IndirectDeviceContext::RefreshMonitorModes(bool refreshMonitorDescription)
 	// Iterate live monitors under monitor lock and push the new mode list.
 	for (const auto &pair : m_Monitors)
 	{
-		IDDCX_MONITOR hMonitor = pair.second;
+		IDDCX_MONITOR hMonitor = pair.second.handle;
 		if (hMonitor == nullptr)
 			continue;
 
@@ -6244,27 +6112,17 @@ _Use_decl_annotations_
 	NTSTATUS
 	VirtualDisplayDriverMonitorAssignSwapChain(IDDCX_MONITOR MonitorObject, const IDARG_IN_SETSWAPCHAIN *pInArgs)
 {
-	stringstream logStream;
-	logStream << "Assigning swap chain:"
-			  << "\n  hSwapChain: " << pInArgs->hSwapChain
-			  << "\n  RenderAdapterLuid: " << pInArgs->RenderAdapterLuid.LowPart << "-" << pInArgs->RenderAdapterLuid.HighPart
-			  << "\n  hNextSurfaceAvailable: " << pInArgs->hNextSurfaceAvailable;
-	vddlog("d", logStream.str().c_str());
-	auto *pContext = WdfObjectGet_IndirectDeviceContextWrapper(MonitorObject);
-	pContext->pContext->AssignSwapChain(MonitorObject, pInArgs->hSwapChain, pInArgs->RenderAdapterLuid, pInArgs->hNextSurfaceAvailable);
-	vddlog("d", "Swap chain assigned successfully.");
-	return STATUS_SUCCESS;
+	const auto context = *WdfObjectGet_IndirectDeviceContextWrapper(MonitorObject);
+	return context.pContext->AssignSwapChain(MonitorObject, context.monitorGeneration,
+		pInArgs->hSwapChain, pInArgs->RenderAdapterLuid, pInArgs->hNextSurfaceAvailable);
 }
 
 _Use_decl_annotations_
 	NTSTATUS
 	VirtualDisplayDriverMonitorUnassignSwapChain(IDDCX_MONITOR MonitorObject)
 {
-	stringstream logStream;
-	logStream << "Unassigning swap chain for monitor object: " << MonitorObject;
-	vddlog("d", logStream.str().c_str());
-	auto *pContext = WdfObjectGet_IndirectDeviceContextWrapper(MonitorObject);
-	pContext->pContext->UnassignSwapChain(MonitorObject);
+	const auto context = *WdfObjectGet_IndirectDeviceContextWrapper(MonitorObject);
+	context.pContext->UnassignSwapChain(MonitorObject, context.monitorGeneration);
 	vddlog("d", "Swap chain unassigned successfully.");
 	return STATUS_SUCCESS;
 }
@@ -6319,6 +6177,10 @@ _Use_decl_annotations_
 		IDDCX_MONITOR MonitorObject,
 		const IDARG_IN_MONITOR_SET_DEFAULT_HDR_METADATA *pInArgs)
 {
+	const auto *wrapper = WdfObjectGet_IndirectDeviceContextWrapper(MonitorObject);
+	if (!wrapper || !wrapper->pContext)
+		return STATUS_SUCCESS;
+	const auto context = *wrapper;
 	stringstream logStream;
 	logStream << "Setting default HDR metadata for monitor object: " << MonitorObject;
 	vddlog("d", logStream.str().c_str());
@@ -6362,11 +6224,7 @@ _Use_decl_annotations_
 		vddlog("d", logStream.str().c_str());
 	}
 
-	auto *pContext = WdfObjectGet_IndirectDeviceContextWrapper(MonitorObject);
-	if (pContext && pContext->pContext)
-	{
-		pContext->pContext->UpdateMonitorHdrMetadata(MonitorObject, true, maxNits, minNits, maxFALL);
-	}
+	context.pContext->UpdateMonitorHdrMetadata(MonitorObject, context.monitorGeneration, true, maxNits, minNits, maxFALL);
 
 	vddlog("d", "Default HDR metadata set successfully.");
 

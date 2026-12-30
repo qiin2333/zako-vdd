@@ -162,6 +162,33 @@ VOID VirtualDisplayDriverIoDeviceControl(
 
 	switch (IoControlCode)
 	{
+	case IOCTL_VDD_PREPARE_IDLE_RESTART:
+	case IOCTL_VDD_CANCEL_IDLE_RESTART:
+	{
+		auto* wrapper = WdfObjectGet_IndirectDeviceContextWrapper(Device);
+		if (!wrapper || !wrapper->pContext)
+		{
+			WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+			return;
+		}
+		const bool prepare = IoControlCode == IOCTL_VDD_PREPARE_IDLE_RESTART;
+		PVOID output = nullptr;
+		if (prepare)
+		{
+			const auto status = WdfRequestRetrieveOutputBuffer(Request, sizeof(VDD_IDLE_RESTART), &output, nullptr);
+			if (!NT_SUCCESS(status))
+			{
+				WdfRequestComplete(Request, status);
+				return;
+			}
+		}
+		const auto pid = WdfRequestGetRequestorProcessId(Request);
+		const bool granted = wrapper->pContext->RequestIdleRestart(pid, static_cast<VDD_IDLE_RESTART*>(output));
+		WdfRequestCompleteWithInformation(Request, granted ? STATUS_SUCCESS : STATUS_DEVICE_BUSY,
+		                                 granted && prepare ? sizeof(VDD_IDLE_RESTART) : 0);
+		return;
+	}
+
 	case IOCTL_VDD_PING:
 	{
 		// Cheap "is the driver alive" probe used by Sunshine to decide

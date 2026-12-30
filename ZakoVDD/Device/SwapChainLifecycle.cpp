@@ -85,7 +85,10 @@ bool IndirectDeviceContext::StartProcessorLocked(IDDCX_MONITOR monitor, UINT64 g
 			m_workerStopEvents[monitor] = {generation, slot.first->second->StopEvent()};
 		}
 		if (slot.first->second->Start())
+		{
+			m_IdleRestart.Assigned();
 			return true;
+		}
 	}
 	catch (...)
 	{

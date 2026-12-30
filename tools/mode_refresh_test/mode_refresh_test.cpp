@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "../../Common/Include/IdleRestart.h"
 #include <objbase.h>
 #include <algorithm>
 #include <atomic>

@@ -4,6 +4,7 @@
 #include "..\Rendering\SwapChainProcessor.h"
 
 #include <atomic>
+#include <IdleRestart.h>
 #include <condition_variable>
 #include <cstddef>
 #include <map>
@@ -43,6 +44,27 @@ namespace Microsoft
 			NTSTATUS OpenFrameChannel(const VDD_FRAME_CHANNEL_OPEN_REQUEST& request,
 			                          HANDLE targetProcess,
 			                          VDD_FRAME_CHANNEL_OPEN_RESPONSE& response);
+
+			bool IdleRestartReserved() const { return m_IdleRestart.Reserved(); }
+			bool RequestIdleRestart(DWORD pid, VDD_IDLE_RESTART* result)
+			{
+				// IddCx owns the IOCTL callback. Never wait on a monitor operation
+				// that may need the same callback stack to make progress.
+				std::unique_lock<std::recursive_mutex> lifecycle(m_lifecycleMutex, std::try_to_lock);
+				if (!lifecycle)
+					return false;
+				if (!result)
+					return m_IdleRestart.Cancel(pid);
+				std::unique_lock<std::recursive_timed_mutex> monitors(m_monitorsMutex, std::try_to_lock);
+				if (!monitors || !m_Monitors.empty() || !m_ProcessingThreads.empty())
+					return false;
+				std::unique_lock<std::mutex> retiring(m_RetirementMutex, std::try_to_lock);
+				if (!retiring || !m_RetiringProcessors.empty())
+					return false;
+				DWORD handles = 0;
+				return GetProcessHandleCount(GetCurrentProcess(), &handles) &&
+				       m_IdleRestart.Reserve(pid, handles, GetTickCount64(), *result);
+			}
 
 			bool HasActiveSwapChain() const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return !m_ProcessingThreads.empty(); }
 			bool HasActiveMonitor() const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return !m_Monitors.empty(); }
@@ -132,6 +154,7 @@ namespace Microsoft
 			bool StartProcessorLocked(IDDCX_MONITOR monitor, UINT64 generation, HANDLE frame, std::unique_ptr<SwapChainProcessor> processor);
 			// Only control paths take this mutex. Lock order: lifecycle, monitors, retirement.
 			std::recursive_mutex m_lifecycleMutex;
+			vdd::IdleRestart m_IdleRestart;
 			std::mutex m_reapMutex;
 			// Borrowed until detachment, guarded by m_RetirementMutex.
 			std::map<IDDCX_MONITOR, std::pair<UINT64, HANDLE>> m_workerStopEvents;

@@ -27,6 +27,7 @@ Extract 'ZakoVDD/Device/MonitorLifecycle.cpp' 'bool IndirectDeviceContext::Prepa
 Extract 'ZakoVDD/Device/MonitorLifecycle.cpp' 'bool IndirectDeviceContext::DestroyAllMonitors(' 'IndirectDeviceContext::MonitorRecreationResult IndirectDeviceContext::RecreateAllMonitors(' 'batch.inc'
 Extract 'ZakoVDD/Rendering/SwapChainProcessor.cpp' 'bool SwapChainProcessor::Start()' 'SwapChainProcessor::~SwapChainProcessor()' 'start.inc'
 Extract 'ZakoVDD/Rendering/SwapChainProcessor.cpp' 'DWORD CALLBACK SwapChainProcessor::RunThread(' 'void SwapChainProcessor::PollCursor()' 'worker.inc'
+Extract 'ZakoVDD/Device/IndirectDeviceContext.h' 'bool IdleRestartReserved()' 'bool HasActiveSwapChain()' 'idle.inc'
 Extract 'ZakoVDD/Device/IndirectDeviceContext.h' 'struct MonitorRegistration' 'std::map<unsigned int, MonitorCreationParams> m_MonitorCreationParams' 'registration.inc'
 Extract 'ZakoVDD/Device/MonitorLifecycle.cpp' 'IDDCX_MONITOR IndirectDeviceContext::CreateAndArriveMonitorLocked(' 'bool IndirectDeviceContext::DestroyMonitor(' 'arrival.inc'
 Extract 'ZakoVDD/Device/MonitorLifecycle.cpp' 'bool IndirectDeviceContext::DestroyMonitor(' 'bool IndirectDeviceContext::DepartMonitor(' 'destroy.inc'

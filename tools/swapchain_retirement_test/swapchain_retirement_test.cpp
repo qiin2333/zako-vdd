@@ -66,6 +66,10 @@ public:
     HANDLE m_event;
 };
 
+#include "hdr_settings.inc"
+static mutex s_HdrSettingsMutex;
+static map<IDDCX_MONITOR,MonitorHdrSettings> s_MonitorHdrSettingsMap;
+
 // Worker double: a real thread that returns once terminate is signaled and its
 // exit gate is open. A gated worker models one that is still inside an IddCx
 // call; Release() models the IddCx callback returning. Stop() and the
@@ -77,6 +81,12 @@ public:
     bool Stop(DWORD timeoutMs);
     void PollCursor();
     void ServiceCursor();
+    unsigned hdrUpdates=0;
+    MonitorHdrSettings published{};
+    void UpdateHdrLuminanceMetadata(float peak,float minNits,float fall) {
+        ++hdrUpdates;
+        published={peak,minNits,fall};
+    }
     void Start() {
         m_hTerminateEvent.Attach(CreateEventW(nullptr,FALSE,FALSE,nullptr));
         m_hExitGate.Attach(CreateEventW(nullptr,TRUE,m_gated?FALSE:TRUE,nullptr));
@@ -142,6 +152,7 @@ public:
     function<bool(unsigned,IDDCX_MONITOR)> onDeparture;
     vector<unsigned> started;
     bool DestroyMonitor(unsigned index);
+    void UpdateMonitorHdrLuminanceMetadata(IDDCX_MONITOR monitor,UINT64 generation);
     NTSTATUS AssignSwapChain(IDDCX_MONITOR monitor,UINT64 generation,IDDCX_SWAPCHAIN,LUID,HANDLE);
     NTSTATUS Assign(IDDCX_MONITOR monitor,UINT64 generation) {
         return AssignSwapChain(monitor,generation,nullptr,{},nullptr);
@@ -200,6 +211,10 @@ void IndirectDeviceContext::StartSwapChainLocked(unsigned index,IDDCX_MONITOR,ID
 #include "arrival.inc"
 #include "destroy.inc"
 #include "assign.inc"
+#include "hdr.inc"
+struct IDARG_IN_MONITOR_SET_DEFAULT_HDR_METADATA {};
+NTSTATUS
+#include "hdr_callback.inc"
 #include "retirement.inc"
 
 // Releases gated workers even when a Require throws, so the context destructor
@@ -221,6 +236,41 @@ int main() {
         catch(const exception& ex) {++failed;cout<<"FAIL "<<name<<": "<<ex.what()<<'\n';}
     };
     constexpr auto abandon=STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+    test("hdr_callback_uses_luminance_published_before_creation_unlocks",[]{
+        IndirectDeviceContext ctx;
+        IDARG_IN_MONITORCREATE request;
+        unique_lock creation(ctx.m_monitorsMutex);
+        const auto handle=ctx.CreateAndArriveMonitorLocked(0,request,{1});
+        Require(handle!=nullptr,"arrival failed");
+        auto& worker=ctx.m_ProcessingThreads[handle];
+        worker=make_unique<SwapChainProcessor>(false);
+        worker->Start();
+        Event entered,returned;
+        entered.Attach(CreateEventW(nullptr,TRUE,FALSE,nullptr));
+        returned.Attach(CreateEventW(nullptr,TRUE,FALSE,nullptr));
+        Require(entered.Get() && returned.Get(),"event creation failed");
+        thread callback([&]{
+            SetEvent(entered.Get());
+            VirtualDisplayDriverEvtIddCxMonitorSetDefaultHdrMetadata(handle,nullptr);
+            SetEvent(returned.Get());
+        });
+        const auto ready=WaitForSingleObject(entered.Get(),2000);
+        const auto queued=WaitForSingleObject(returned.Get(),20);
+        {
+            lock_guard<mutex> lock(s_HdrSettingsMutex);
+            s_MonitorHdrSettingsMap[handle]={650.0f,0.005f,270.0f};
+        }
+        creation.unlock();
+        callback.join();
+        const auto configured=s_MonitorHdrSettingsMap.at(handle);
+        s_MonitorHdrSettingsMap.clear();
+        Require(ready==WAIT_OBJECT_0 && queued==WAIT_TIMEOUT,"callback did not wait for creation");
+        Require(configured.maxNits==650.0f && configured.minNits==0.005f && configured.maxFALL==270.0f,"overwrote configured HDR luminance");
+        Require(worker->hdrUpdates==1 && worker->published.maxNits==650.0f &&
+                worker->published.minNits==0.005f && worker->published.maxFALL==270.0f,"published default luminance");
+        VirtualDisplayDriverEvtIddCxMonitorSetDefaultHdrMetadata(handle,nullptr);
+        Require(s_MonitorHdrSettingsMap.empty() && worker->hdrUpdates==1,"missing settings replaced with defaults");
+    });
     test("creation_failures_do_not_leave_a_registration",[]{
         IndirectDeviceContext ctx;
         IDARG_IN_MONITORCREATE request;

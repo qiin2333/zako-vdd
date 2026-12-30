@@ -264,24 +264,27 @@ void IndirectDeviceContext::CommitModes2(const IDARG_IN_COMMITMODES2 *pInArgs)
 	}
 }
 
-void IndirectDeviceContext::UpdateMonitorHdrLuminanceMetadata(IDDCX_MONITOR Monitor, UINT64 generation, float maxNits, float minNits, float maxFALL)
+void IndirectDeviceContext::UpdateMonitorHdrLuminanceMetadata(IDDCX_MONITOR Monitor, UINT64 generation)
 {
 	auto lock = LockForMonitorCallback(generation);
 	if (!lock || FindActiveMonitorLocked(Monitor, generation) == m_Monitors.end())
 		return;
 
+	// CreateMonitor holds the monitor lock through arrival and publication
+	// of the configured luminance. Never write back a pre-arrival snapshot.
+	MonitorHdrSettings settings;
 	{
 		lock_guard<mutex> hdrLock(s_HdrSettingsMutex);
-		auto &hdrSettings = s_MonitorHdrSettingsMap[Monitor];
-		hdrSettings.maxNits = maxNits;
-		hdrSettings.minNits = minNits;
-		hdrSettings.maxFALL = maxFALL;
+		auto it = s_MonitorHdrSettingsMap.find(Monitor);
+		if (it == s_MonitorHdrSettingsMap.end())
+			return;
+		settings = it->second;
 	}
 
 	auto procIt = m_ProcessingThreads.find(Monitor);
 	if (procIt != m_ProcessingThreads.end() && procIt->second)
 	{
-		procIt->second->UpdateHdrLuminanceMetadata(maxNits, minNits, maxFALL);
+		procIt->second->UpdateHdrLuminanceMetadata(settings.maxNits, settings.minNits, settings.maxFALL);
 	}
 }
 

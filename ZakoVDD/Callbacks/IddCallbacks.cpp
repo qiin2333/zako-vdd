@@ -1,7 +1,6 @@
 #include "IddCallbacks.h"
 #include "..\Device\DisplayModeHelpers.h"
 #include "..\Device\IndirectDeviceContextWrapper.h"
-#include "..\Device\MonitorState.h"
 #include "..\Core\DriverState.h"
 #include "..\Logging\Logger.h"
 #include "..\Util\StringConversion.h"
@@ -305,49 +304,10 @@ _Use_decl_annotations_
 	if (!wrapper || !wrapper->pContext)
 		return STATUS_SUCCESS;
 	const auto context = *wrapper;
-	VDD_LOG_DEBUG_STREAM("Setting default HDR metadata for monitor object: " << MonitorObject);
-
-	// Get the HDR luminance settings for this monitor
-	float maxNits = 1000.0f; // Default max luminance
-	float minNits = 0.0001f; // Default min luminance
-	float maxFALL = 0.0f;     // Default MaxFALL
-
-	{
-		lock_guard<mutex> lock(s_HdrSettingsMutex);
-		auto it = s_MonitorHdrSettingsMap.find(MonitorObject);
-		if (it != s_MonitorHdrSettingsMap.end())
-		{
-			maxNits = it->second.maxNits;
-			minNits = it->second.minNits;
-			maxFALL = it->second.maxFALL;
-			VDD_LOG_DEBUG_STREAM("Retrieved HDR settings - MaxNits: " << maxNits
-			                     << ", MinNits: " << minNits
-			                     << ", MaxFALL: " << maxFALL);
-		}
-		else
-		{
-			VDD_LOG_DEBUG("Using default HDR luminance settings (monitor not found in settings map)");
-		}
-	}
-
-	// Log the incoming metadata type
-	if (pInArgs)
-	{
-		VDD_LOG_DEBUG_STREAM("HDR Metadata Type: " << static_cast<int>(pInArgs->Type));
-
-		// Log current luminance settings being applied
-		VDD_LOG_DEBUG_STREAM("Applying HDR10 metadata - MaxMasteringLuminance: " << maxNits
-		                     << " nits, MinMasteringLuminance: " << (minNits * 10000.0f) << " (normalized)");
-	}
-
-	// This callback supplies default HDR10 mastering metadata for any
-	// HDR-capable monitor. It is not an indication that the active path is
-	// currently in HDR mode; CommitModes2 and per-frame surface color space
-	// are authoritative for that state.
-	context.pContext->UpdateMonitorHdrLuminanceMetadata(MonitorObject, context.monitorGeneration, maxNits, minNits, maxFALL);
-
-	VDD_LOG_DEBUG("Default HDR metadata set successfully.");
-
+	UNREFERENCED_PARAMETER(pInArgs);
+	// Default mastering metadata does not imply an active HDR path.
+	// CommitModes2 and the surface color space determine that state.
+	context.pContext->UpdateMonitorHdrLuminanceMetadata(MonitorObject, context.monitorGeneration);
 	return STATUS_SUCCESS;
 }
 

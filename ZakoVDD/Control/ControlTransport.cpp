@@ -227,6 +227,7 @@ VOID VirtualDisplayDriverIoDeviceControl(
 		}
 		RtlCopyMemory(buffer, pInBuffer, copyLen);
 		buffer[copyLen / sizeof(wchar_t)] = L'\0';
+		bool dispatched = false;
 
 		try
 		{
@@ -234,7 +235,7 @@ VOID VirtualDisplayDriverIoDeviceControl(
 			string bufferstr = WStringToString(bufferwstr);
 			VDD_LOG_VERBOSE(("[IOCTL] " + bufferstr).c_str());
 
-			DispatchVddCommandBuffer(buffer);
+			dispatched = DispatchVddCommandBuffer(buffer);
 		}
 		catch (const std::exception &e)
 		{
@@ -245,7 +246,7 @@ VOID VirtualDisplayDriverIoDeviceControl(
 			VDD_LOG_ERROR("Unknown exception during IOCTL command dispatch");
 		}
 
-		WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 0);
+		WdfRequestCompleteWithInformation(Request, dispatched ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL, 0);
 		return;
 	}
 

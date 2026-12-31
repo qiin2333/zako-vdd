@@ -5,6 +5,7 @@
 struct IndirectDeviceContextWrapper
 {
 	Microsoft::IndirectDisp::IndirectDeviceContext* pContext;
+	UINT64 monitorGeneration; // Immutable for the lifetime of a monitor object.
 
 	void Cleanup()
 	{

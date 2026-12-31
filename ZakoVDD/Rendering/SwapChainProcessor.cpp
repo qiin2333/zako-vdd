@@ -65,27 +65,31 @@ SwapChainProcessor::SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, shared_ptr<Di
 	{
 		VDD_LOG_DEBUG("[VddCursor] Skipping CursorExporter (no monitor handle or hardware cursor disabled)");
 	}
+}
 
+bool SwapChainProcessor::CreateStopEvent()
+{
 	m_hTerminateEvent.Attach(CreateEvent(nullptr, FALSE, FALSE, nullptr));
 	if (!m_hTerminateEvent.Get())
 	{
-		VDD_LOG_ERROR_STREAM("Failed to create terminate event. GetLastError: " << GetLastError());
-	}
-	else
-	{
-		VDD_LOG_DEBUG("Terminate event created successfully.");
+		VDD_LOG_ERROR("Failed to create swap-chain stop event");
+		return false;
 	}
 
-	// Immediately create and run the swap-chain processing thread, passing 'this' as the thread parameter
+	return true;
+}
+
+bool SwapChainProcessor::Start()
+{
+	if (!m_hTerminateEvent.Get() || m_hThread.Get())
+		return false;
 	m_hThread.Attach(CreateThread(nullptr, 0, RunThread, this, 0, nullptr));
 	if (!m_hThread.Get())
 	{
-		VDD_LOG_ERROR_STREAM("Failed to create swap-chain processing thread. GetLastError: " << GetLastError());
+		VDD_LOG_ERROR("Failed to create swap-chain worker");
+		return false;
 	}
-	else
-	{
-		VDD_LOG_DEBUG("Swap-chain processing thread created and started successfully.");
-	}
+	return true;
 }
 
 SwapChainProcessor::~SwapChainProcessor()
@@ -117,6 +121,8 @@ bool SwapChainProcessor::Stop(DWORD timeoutMs)
 		VDD_LOG_DEBUG("Thread terminated successfully.");
 		return true;
 	case WAIT_TIMEOUT:
+		if (timeoutMs == 0) // A retirement scan is a poll, not a missed deadline.
+			return false;
 		// The worker is still inside an IddCx call or WdfObjectDelete(swap chain).
 		// Those can only finish once the IddCx callback that holds the monitor
 		// lock has returned, so the caller must not keep waiting for them here.

@@ -3,6 +3,8 @@
 #include "..\Driver.h"
 #include "..\Rendering\SwapChainProcessor.h"
 
+#include <atomic>
+#include <MonitorCallbackQueue.h>
 #include <condition_variable>
 #include <cstddef>
 #include <map>
@@ -31,23 +33,23 @@ namespace Microsoft
 			void InitAdapter();
 			void FinishInit();
 
-			void CreateMonitor(unsigned int index, const GUID *pClientGuid = nullptr, float maxNits = 1000.0f, float minNits = 0.0001f, float maxFALL = 0.0f, float widthCm = 0.0f, float heightCm = 0.0f);
+			bool CreateMonitor(unsigned int index, const GUID *pClientGuid = nullptr, float maxNits = 1000.0f, float minNits = 0.0001f, float maxFALL = 0.0f, float widthCm = 0.0f, float heightCm = 0.0f);
 			bool DestroyMonitor(unsigned int index);
 
-			void AssignSwapChain(IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
-			void UnassignSwapChain(IDDCX_MONITOR Monitor);
+			NTSTATUS AssignSwapChain(IDDCX_MONITOR Monitor, UINT64 generation, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
+			void UnassignSwapChain(IDDCX_MONITOR Monitor, UINT64 generation);
 			void CommitModes(const IDARG_IN_COMMITMODES *pInArgs);
 			void CommitModes2(const IDARG_IN_COMMITMODES2 *pInArgs);
-			void UpdateMonitorHdrLuminanceMetadata(IDDCX_MONITOR Monitor, float maxNits, float minNits, float maxFALL);
+			void UpdateMonitorHdrLuminanceMetadata(IDDCX_MONITOR Monitor, UINT64 generation);
 			NTSTATUS OpenFrameChannel(const VDD_FRAME_CHANNEL_OPEN_REQUEST& request,
 			                          HANDLE targetProcess,
 			                          VDD_FRAME_CHANNEL_OPEN_RESPONSE& response);
 
-			bool HasActiveSwapChain() const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return !m_ProcessingThreads.empty(); }
-			bool HasActiveMonitor() const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return !m_Monitors.empty(); }
-			bool HasMonitor(unsigned int index) const { std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex); return m_Monitors.count(index) > 0; }
+			bool HasActiveSwapChain() const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return !m_ProcessingThreads.empty(); }
+			bool HasActiveMonitor() const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return !m_Monitors.empty(); }
+			bool HasMonitor(unsigned int index) const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return m_Monitors.count(index) > 0; }
 			void UnassignAllSwapChains();
-			void DestroyAllMonitors();
+			bool DestroyAllMonitors();
 			MonitorRecreationResult RecreateAllMonitors();
 
 			int RefreshMonitorModes(bool refreshMonitorDescription, bool reuseLiveDescriptions = false);
@@ -61,9 +63,7 @@ namespace Microsoft
 		// also creates the D3D11 device, so its budget is tighter than Unassign's.
 		static constexpr DWORD UnassignJoinTimeoutMs = 1000;
 		static constexpr DWORD AssignJoinTimeoutMs = 500;
-		// Control paths run under no IddCx watchdog, but they hold m_monitorsMutex,
-		// so their wait is bounded too: a worker can only be stuck behind an IddCx
-		// callback that itself needs this lock.
+		// The control thread releases the callback lock before draining workers.
 		static constexpr DWORD DestroyJoinTimeoutMs = 2000;
 		// Nothing notifies when a retired worker finally exits, so a wait for its
 		// retirement reaps in slices of this length instead of sleeping to its
@@ -109,9 +109,36 @@ namespace Microsoft
 
 			WDFDEVICE m_WdfDevice;
 			IDDCX_ADAPTER m_Adapter;
-			mutable std::recursive_mutex m_monitorsMutex;
-			std::map<unsigned int, IDDCX_MONITOR> m_Monitors;
-			std::map<unsigned int, GUID> m_MonitorGuids;
+			// A callback can outlive a departure and a new monitor at the same
+			// connector can reuse the WDF handle. Copy the generation from the
+			// monitor's WDF context at callback entry, before taking the lock.
+			struct MonitorRegistration
+			{
+				IDDCX_MONITOR handle;
+				UINT64 generation;
+				bool arrived;
+				std::vector<BYTE> edid;
+				bool retryDeparture = false;
+			};
+			bool PrepareMonitorLocked(unsigned int index, const MonitorCreationParams &requested, bool &reuse);
+			using MonitorMap = std::map<unsigned int, MonitorRegistration>;
+			std::unique_lock<std::recursive_timed_mutex> LockForMonitorCallback(UINT64 generation);
+			MonitorMap::const_iterator FindActiveMonitorLocked(IDDCX_MONITOR monitor, UINT64 generation) const;
+			IDDCX_MONITOR CreateAndArriveMonitorLocked(unsigned int index, IDARG_IN_MONITORCREATE& create, std::vector<BYTE> edid);
+			bool DepartMonitor(unsigned int index, IDDCX_MONITOR hMonitor);
+			void CleanupDepartedMonitorLocked(unsigned int index, IDDCX_MONITOR hMonitor);
+			bool StartSwapChainLocked(unsigned int monitorIndex, UINT64 generation, IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
+
+			bool StartProcessorLocked(IDDCX_MONITOR monitor, UINT64 generation, std::unique_ptr<SwapChainProcessor> processor);
+			// Only control paths take this mutex. Lock order: lifecycle, monitors, retirement.
+			std::recursive_mutex m_lifecycleMutex;
+			std::mutex m_reapMutex;
+			mutable std::recursive_timed_mutex m_monitorsMutex;
+			UINT64 m_NextMonitorGeneration = 0;
+			// Destructions are serialized. Once detached, the worker belongs
+			// to DestroyMonitor and neither callback must wait for departure.
+			std::atomic<UINT64> m_DepartingGeneration{0};
+			MonitorMap m_Monitors;
 			std::map<unsigned int, MonitorCreationParams> m_MonitorCreationParams;
 			// Mode list each live monitor was created with, i.e. the monitor
 			// description Windows parsed on arrival.
@@ -136,6 +163,12 @@ namespace Microsoft
 		std::mutex m_RetirementMutex;
 		std::condition_variable m_RetirementCv;
 		std::map<IDDCX_MONITOR, unsigned int> m_RetiringProcessors;
+
+			void ApplyHdrLocked(IDDCX_MONITOR monitor, UINT64 generation);
+			bool DrainMonitorCallbacks();
+			vdd::MonitorCallbackQueue m_callbacks{this, [](void* owner) {
+				return static_cast<IndirectDeviceContext*>(owner)->DrainMonitorCallbacks();
+			}};
 
 		public:
 			static const DISPLAYCONFIG_VIDEO_SIGNAL_INFO s_KnownMonitorModes[];

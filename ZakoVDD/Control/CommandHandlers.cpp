@@ -294,12 +294,12 @@ void HandleSetDisplayCountCommand(wchar_t *param)
 	ReloadDriver();
 }
 
-void HandleCreateMonitorCommand(wchar_t *param)
+bool HandleCreateMonitorCommand(wchar_t *param)
 {
 	if (g_GlobalDevice == nullptr)
 	{
 		VDD_LOG_ERROR("Global device not initialized");
-		return;
+		return false;
 	}
 
 	lock_guard<mutex> lock(g_Mutex);
@@ -307,13 +307,13 @@ void HandleCreateMonitorCommand(wchar_t *param)
 	if (!pContext || !pContext->pContext)
 	{
 		VDD_LOG_ERROR("Failed to get device context for monitor creation");
-		return;
+		return false;
 	}
 
 	if (numVirtualDisplays == 0)
 	{
 		VDD_LOG_ERROR("Invalid display count: 0");
-		return;
+		return false;
 	}
 
 	VDD_LOG_INFO("Starting monitor creation");
@@ -434,6 +434,7 @@ void HandleCreateMonitorCommand(wchar_t *param)
 		}
 	}
 
+	bool created = true;
 	for (unsigned int i = 0; i < numVirtualDisplays; i++)
 	{
 		const GUID *pGuid = nullptr;
@@ -453,16 +454,18 @@ void HandleCreateMonitorCommand(wchar_t *param)
 			widthCm = mp.widthCm;
 			heightCm = mp.heightCm;
 		}
-		pContext->pContext->CreateMonitor(i, pGuid, maxNits, minNits, maxFALL, widthCm, heightCm);
+		if (!pContext->pContext->CreateMonitor(i, pGuid, maxNits, minNits, maxFALL, widthCm, heightCm))
+			created = false;
 	}
+	return created;
 }
 
-void HandleDestroyMonitorCommand(wchar_t *)
+bool HandleDestroyMonitorCommand(wchar_t *)
 {
 	if (g_GlobalDevice == nullptr)
 	{
 		VDD_LOG_ERROR("Global device not initialized for monitor destruction");
-		return;
+		return false;
 	}
 
 	lock_guard<mutex> lock(g_Mutex);
@@ -470,7 +473,7 @@ void HandleDestroyMonitorCommand(wchar_t *)
 	if (!pContext || !pContext->pContext)
 	{
 		VDD_LOG_ERROR("Failed to get device context for monitor destruction");
-		return;
+		return false;
 	}
 
 	VDD_LOG_INFO("Starting monitor destruction process");
@@ -479,10 +482,15 @@ void HandleDestroyMonitorCommand(wchar_t *)
 
 	try
 	{
-		pContext->pContext->DestroyAllMonitors();
+		if (!pContext->pContext->DestroyAllMonitors())
+		{
+			VDD_LOG_WARNING("Some monitors are still present after failed departure");
+			return false;
+		}
 		VDD_LOG_DEBUG("Allowing system to stabilize after monitor destruction");
 		Sleep(100);
 		VDD_LOG_INFO("All monitors destroyed successfully");
+		return true;
 	}
 	catch (const exception &e)
 	{
@@ -494,6 +502,7 @@ void HandleDestroyMonitorCommand(wchar_t *)
 		VDD_LOG_ERROR("Unknown exception during monitor destruction");
 		Sleep(200);
 	}
+	return false;
 }
 
 void HandleRefreshModesCommand(wchar_t *)

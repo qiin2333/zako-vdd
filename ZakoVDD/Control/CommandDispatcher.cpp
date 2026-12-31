@@ -11,8 +11,15 @@ struct Command
 	VddCommandAction action;
 };
 
-void DispatchVddCommandBuffer(wchar_t *buffer)
+bool DispatchVddCommandBuffer(wchar_t *buffer)
 {
+	// The caller must be able to distinguish a retained old monitor from a
+	// successful replacement. Keep the existing wire format and prefix parser.
+	if (wcsncmp(buffer, L"CREATEMONITOR", 13) == 0)
+		return HandleCreateMonitorCommand(buffer + 13 + (buffer[13] == L' '));
+	if (wcsncmp(buffer, L"DESTROYMONITOR", 14) == 0)
+		return HandleDestroyMonitorCommand(buffer + 14 + (buffer[14] == L' '));
+
 	Command commands[] = {
 		{L"RELOAD_DRIVER", 13, HandleReloadDriverCommand},
 		{L"HDRPLUS", 7, HandleHdrPlusCommand},
@@ -31,8 +38,6 @@ void DispatchVddCommandBuffer(wchar_t *buffer)
 		{L"SETDISPLAYCOUNT", 15, HandleSetDisplayCountCommand},
 		{L"REFRESHMODES", 12, HandleRefreshModesCommand},
 		{L"SETMODES", 8, HandleSetModesCommand},
-		{L"CREATEMONITOR", 13, HandleCreateMonitorCommand},
-		{L"DESTROYMONITOR", 14, HandleDestroyMonitorCommand},
 	};
 
 	for (const auto &cmd : commands)
@@ -45,9 +50,10 @@ void DispatchVddCommandBuffer(wchar_t *buffer)
 				param++;
 			}
 			cmd.action(param);
-			return;
+			return true;
 		}
 	}
 
 	HandleUnknownCommand(buffer);
+	return true;
 }

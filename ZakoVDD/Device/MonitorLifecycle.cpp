@@ -203,7 +203,8 @@ IDDCX_MONITOR IndirectDeviceContext::CreateAndArriveMonitorLocked(unsigned int i
 			context->pContext = this;
 			context->monitorGeneration = registration.generation;
 			IDARG_OUT_MONITORARRIVAL arrival = {};
-			status = IddCxMonitorArrival(registration.handle, &arrival);
+			status = m_callbacks.Register(registration.handle, registration.generation)
+				? IddCxMonitorArrival(registration.handle, &arrival) : STATUS_UNSUCCESSFUL;
 			if (NT_SUCCESS(status))
 			{
 				registration.arrived = true;
@@ -214,7 +215,10 @@ IDDCX_MONITOR IndirectDeviceContext::CreateAndArriveMonitorLocked(unsigned int i
 	catch (...)
 	{
 		if (registration.handle)
+		{
+			m_callbacks.Remove(registration.handle, registration.generation);
 			WdfObjectDelete(registration.handle);
+		}
 		m_Monitors.erase(inserted.first);
 		throw;
 	}
@@ -223,7 +227,10 @@ IDDCX_MONITOR IndirectDeviceContext::CreateAndArriveMonitorLocked(unsigned int i
 	// report for this object. Release it while the EDID is still alive.
 	const bool failedArrival = registration.handle != nullptr;
 	if (failedArrival)
+	{
+		m_callbacks.Remove(registration.handle, registration.generation);
 		WdfObjectDelete(registration.handle);
+	}
 	m_Monitors.erase(inserted.first);
 	stringstream error;
 	error << (failedArrival ? "Failed to report monitor arrival" : "Failed to create monitor")
@@ -280,6 +287,7 @@ bool IndirectDeviceContext::DestroyMonitor(unsigned int index)
 		return false;
 	}
 	// From this point no cleanup failure can make the old handle live again.
+	m_callbacks.Remove(hMonitor, registration.generation);
 	m_Monitors.erase(monIt);
 	ReleaseCursorEventLocked(hMonitor, true);
 	CleanupDepartedMonitorLocked(index, hMonitor);

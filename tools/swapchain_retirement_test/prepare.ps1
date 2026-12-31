@@ -33,6 +33,6 @@ Extract 'ZakoVDD/Device/SwapChainLifecycle.cpp' 'std::unique_lock<std::recursive
 Extract 'ZakoVDD/Device/SwapChainLifecycle.cpp' 'void IndirectDeviceContext::UpdateMonitorHdrLuminanceMetadata(' 'NTSTATUS IndirectDeviceContext::OpenFrameChannel(' 'hdr.inc'
 Extract 'ZakoVDD/Callbacks/IddCallbacks.cpp' 'VirtualDisplayDriverEvtIddCxMonitorSetDefaultHdrMetadata(' '_Use_decl_annotations_' 'hdr_callback.inc'
 Extract 'ZakoVDD/Device/MonitorState.h' 'struct MonitorHdrSettings' 'extern std::map<IDDCX_MONITOR' 'hdr_settings.inc'
-Extract 'ZakoVDD/Device/SwapChainLifecycle.cpp' 'void IndirectDeviceContext::UnassignSwapChain(' '' 'retirement.inc'
+Extract 'ZakoVDD/Device/SwapChainLifecycle.cpp' 'bool IndirectDeviceContext::DrainMonitorCallbacks(' '' 'retirement.inc'
 Extract 'ZakoVDD/Rendering/SwapChainProcessor.cpp' 'SwapChainProcessor::~SwapChainProcessor()' 'void SwapChainProcessor::PublishModeMetadata(' 'stop.inc'
 Extract 'ZakoVDD/Rendering/SwapChainProcessor.cpp' 'void SwapChainProcessor::PollCursor()' 'void SwapChainProcessor::RunCore()' 'cursor_service.inc'

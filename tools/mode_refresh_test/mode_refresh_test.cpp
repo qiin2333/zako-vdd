@@ -23,6 +23,7 @@ using namespace std;
 using Mode = tuple<int,int,int,int>;
 using Modes = vector<Mode>;
 using IDDCX_MONITOR = void*;
+#include "../../Common/Include/MonitorCallbackQueue.h"
 using IDDCX_SWAPCHAIN = void*;
 using NTSTATUS = LONG;
 constexpr LONG STATUS_SUCCESS = 0;
@@ -119,6 +120,7 @@ class IndirectDeviceContext {
 public:
 #include "creation_params.inc"
     struct MonitorRecreationResult { size_t expected=0,recreated=0; };
+    vdd::MonitorCallbackQueue m_callbacks{this, [](void*) {return false;}};
     struct Worker {};
     using SwapChainProcessor=Worker;
     void* m_Adapter=nullptr;

@@ -26,6 +26,7 @@ IndirectDeviceContext::IndirectDeviceContext(_In_ WDFDEVICE WdfDevice) : m_WdfDe
 
 IndirectDeviceContext::~IndirectDeviceContext()
 {
+	m_callbacks.Shutdown();
 	VDD_LOG_DEBUG("Destroying IndirectDeviceContext. Starting cleanup process.");
 
 	try
@@ -33,10 +34,6 @@ IndirectDeviceContext::~IndirectDeviceContext()
 		// Processors kept by a bounded stop earlier are joined here; nothing
 		// else runs at this point.
 		ReapRetiredProcessors(INFINITE);
-		{
-			std::lock_guard<std::mutex> retirementLock(m_RetirementMutex);
-			m_workerStopEvents.clear();
-		}
 
 		for (auto &pair : m_ProcessingThreads)
 		{

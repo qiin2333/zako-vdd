@@ -121,6 +121,8 @@ bool SwapChainProcessor::Stop(DWORD timeoutMs)
 		VDD_LOG_DEBUG("Thread terminated successfully.");
 		return true;
 	case WAIT_TIMEOUT:
+		if (timeoutMs == 0) // A retirement scan is a poll, not a missed deadline.
+			return false;
 		// The worker is still inside an IddCx call or WdfObjectDelete(swap chain).
 		// Those can only finish once the IddCx callback that holds the monitor
 		// lock has returned, so the caller must not keep waiting for them here.

@@ -21,6 +21,7 @@
 #include <mutex>
 #include <atomic>
 #include <IdleRestart.h>
+#include <MonitorCallbackQueue.h>
 #include <condition_variable>
 
 #include "Trace.h"
@@ -248,8 +249,6 @@ namespace Microsoft
             std::recursive_mutex m_lifecycleMutex;
             vdd::IdleRestart m_IdleRestart;
             std::mutex m_reapMutex;
-            // Borrowed until detachment, guarded by m_RetirementMutex.
-            std::map<IDDCX_MONITOR, std::pair<UINT64, HANDLE>> m_workerStopEvents;
             mutable std::recursive_timed_mutex m_monitorsMutex;
             UINT64 m_NextMonitorGeneration = 0;
             // Destructions are serialized. Once detached, the worker belongs
@@ -271,6 +270,12 @@ namespace Microsoft
             std::mutex m_RetirementMutex;
             std::condition_variable m_RetirementCv;
             std::map<IDDCX_MONITOR, unsigned int> m_RetiringProcessors;
+
+            void ApplyHdrLocked(IDDCX_MONITOR monitor, UINT64 generation);
+            bool DrainMonitorCallbacks();
+            vdd::MonitorCallbackQueue m_callbacks{this, [](void* owner) {
+                return static_cast<IndirectDeviceContext*>(owner)->DrainMonitorCallbacks();
+            }};
 
         public:
             static const DISPLAYCONFIG_VIDEO_SIGNAL_INFO s_KnownMonitorModes[];

@@ -15,6 +15,10 @@ function Assert-Version {
 }
 
 Assert-Version `
+    -Arguments @{ Ref = 'refs/heads/build/win10-test'; BaseRef = ''; RefName = 'build/win10-test'; RunNumber = 456 } `
+    -ExpectedVersion '15.0.0.456' `
+    -ExpectedWin10 $true
+Assert-Version `
     -Arguments @{ Ref = 'refs/tags/v0.15.7'; BaseRef = ''; RefName = 'v0.15.7'; RunNumber = 321 } `
     -ExpectedVersion '15.0.15.7' `
     -ExpectedWin10 $true

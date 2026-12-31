@@ -34,7 +34,7 @@ jobs:
           fetch-depth: 0
 
       - name: Guard Win10 compatibility invariants
-        if: github.base_ref == 'win10' || github.ref_name == 'win10' || startsWith(github.ref, 'refs/tags/v0.15.')
+        if: github.base_ref == 'win10' || github.ref_name == 'win10' || startsWith(github.ref, 'refs/heads/build/win10-') || startsWith(github.ref, 'refs/tags/v0.15.')
         shell: pwsh
         run: ./.github/scripts/Test-Win10Compatibility.ps1
 

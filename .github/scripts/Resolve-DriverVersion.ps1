@@ -10,6 +10,7 @@ $ErrorActionPreference = 'Stop'
 $maximumComponent = 65534
 $isWin10Line = $BaseRef -eq 'win10' -or
     $RefName -eq 'win10' -or
+    $Ref -like 'refs/heads/build/win10-*' -or
     $Ref -match '^refs/tags/v0\.15\.'
 
 if ($Ref -match '^refs/tags/(v.+)$') {

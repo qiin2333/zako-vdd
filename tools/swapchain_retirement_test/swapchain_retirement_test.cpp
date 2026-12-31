@@ -29,6 +29,7 @@
 
 using namespace std;
 using IDDCX_MONITOR = void*;
+#include "../../Common/Include/MonitorCallbackQueue.h"
 using IDDCX_SWAPCHAIN = void*;
 using Microsoft::WRL::Wrappers::Event;
 namespace Microsoft { namespace WRL { namespace Wrappers { typedef HandleT<HandleTraits::HANDLENullTraits> Thread; } } }
@@ -118,7 +119,7 @@ static void WdfObjectDelete(IDDCX_MONITOR handle) {
 class IndirectDeviceContext {
 public:
     static constexpr DWORD UnassignJoinTimeoutMs = 40;
-    static constexpr DWORD AssignJoinTimeoutMs = 20;
+    DWORD AssignJoinTimeoutMs = 20; // Success cases override only the callback deadline.
     static constexpr DWORD DestroyJoinTimeoutMs = 60;
     static constexpr DWORD RetirementReapSliceMs = 5;
     void* m_Adapter=nullptr;
@@ -145,6 +146,11 @@ public:
     map<IDDCX_MONITOR,unsigned int> m_RetiringProcessors;
     void UnassignSwapChain(IDDCX_MONITOR Monitor,UINT64 generation=1);
     void UnassignAllSwapChains();
+    void ApplyHdrLocked(IDDCX_MONITOR monitor,UINT64 generation);
+    bool DrainMonitorCallbacks();
+    vdd::MonitorCallbackQueue m_callbacks{this, [](void* owner) {
+        return static_cast<IndirectDeviceContext*>(owner)->DrainMonitorCallbacks();
+    }};
     unique_ptr<SwapChainProcessor> DetachProcessorLocked(IDDCX_MONITOR Monitor);
     bool RetireProcessor(unique_ptr<SwapChainProcessor> processor,IDDCX_MONITOR Monitor,DWORD timeoutMs);
     void FinishProcessorRetirement(IDDCX_MONITOR Monitor);
@@ -212,6 +218,16 @@ static long long MillisSince(Clock::time_point start) {
     return std::chrono::duration_cast<chrono::milliseconds>(Clock::now()-start).count();
 }
 
+template<class Check>
+static bool Eventually(Check check) {
+    const auto end=Clock::now()+chrono::seconds(3);
+    do {
+        if(check()) return true;
+        this_thread::sleep_for(chrono::milliseconds(5));
+    } while(Clock::now()<end);
+    return false;
+}
+
 int main() {
     int passed=0,failed=0;
     cout<<unitbuf;
@@ -230,11 +246,11 @@ int main() {
             ctx.nextWorker->failEvent=failEvent;
             ctx.nextWorker->failThread=!failEvent;
             Require(ctx.Assign(h,generation)==abandon,"driver accepted a swap chain without a worker");
-            Require(ctx.m_ProcessingThreads.empty() && ctx.m_workerStopEvents.empty(),"partial worker published");
+            Require(ctx.m_ProcessingThreads.empty() && !ctx.m_callbacks.HasWorker(h),"partial worker published");
         }
         ctx.nextWorker=make_unique<SwapChainProcessor>(false);
         Require(ctx.Assign(h,generation)==STATUS_SUCCESS,"retry did not start");
-        Require(ctx.DestroyMonitor(0) && ctx.m_workerStopEvents.empty(),"worker event survived detachment");
+        Require(ctx.DestroyMonitor(0) && !ctx.m_callbacks.HasWorker(h),"worker event survived detachment");
     });
     test("blocked_callbacks_have_a_deadline_and_only_stop_their_generation",[=]{
         IndirectDeviceContext ctx;
@@ -257,11 +273,130 @@ int main() {
             SetEvent(done.Get());
         });
         const auto result=WaitForSingleObject(done.Get(),1500);
+        // The processor can disappear as soon as we unlock. Observe exit
+        // while the monitor lock still protects our borrowed test pointer.
+        const bool exited=result==WAIT_OBJECT_0 && worker->WaitForExit(1000);
         lock.unlock();
         callback.join();
         Require(result==WAIT_OBJECT_0 && status==abandon,"callback waited indefinitely for the lock");
-        Require(!premature && worker->WaitForExit(1000),"timeout stopped the wrong worker or lost unassign");
+        Require(!premature && exited,"timeout stopped the wrong worker or lost unassign");
+        Require(Eventually([&]{
+            lock_guard guard(ctx.m_monitorsMutex);
+            return ctx.m_ProcessingThreads.empty() && ctx.RetiringCount(h)==0;
+        }),"timed-out unassign needed another callback to reap the worker");
         Require(ctx.DestroyMonitor(0),"could not reap stopped worker");
+    });
+    test("deferred_unassign_reaps_late_exit_without_another_callback",[]{
+        IndirectDeviceContext ctx;
+        IDARG_IN_MONITORCREATE request;
+        auto h=ctx.CreateAndArriveMonitorLocked(0,request,{1});
+        const auto gen=request.context.monitorGeneration;
+        ctx.nextWorker=make_unique<SwapChainProcessor>(true);
+        Require(ctx.Assign(h,gen)==STATUS_SUCCESS,"worker did not start");
+        auto* worker=ctx.m_ProcessingThreads.at(h).get();
+        unique_lock lock(ctx.m_monitorsMutex);
+        thread callback([&]{ctx.UnassignSwapChain(h,gen);});
+        callback.join();
+        const bool revoked=!ctx.m_callbacks.HasWorker(h);
+        lock.unlock();
+        const bool retired=Eventually([&]{
+            lock_guard guard(ctx.m_monitorsMutex);
+            return ctx.m_ProcessingThreads.empty() && ctx.RetiringCount(h)==1;
+        });
+        // The worker cannot exit until this gate opens. Do not access it
+        // afterwards; the timer owns the last reference once detached.
+        worker->Release();
+        Require(revoked && retired,"worker remained active after lock timeout");
+        Require(Eventually([&]{return ctx.RetiringCount(h)==0;}),"late exit was never reaped");
+    });
+    test("shutdown_cancels_pending_monitor_callbacks",[]{
+        IndirectDeviceContext ctx;
+        IDARG_IN_MONITORCREATE request;
+        auto h=ctx.CreateAndArriveMonitorLocked(0,request,{1});
+        auto gen=request.context.monitorGeneration;
+        unique_lock lock(ctx.m_monitorsMutex);
+        thread callback([&]{ctx.UpdateMonitorHdrMetadata(h,gen);});
+        callback.join();
+        ctx.m_callbacks.Shutdown();
+        lock.unlock();
+        vdd::MonitorCallbackQueue::Pending pending{};
+        Require(!ctx.m_callbacks.Take(pending) && !ctx.m_callbacks.Register(h,gen+1),"shutdown left work queued");
+    });
+    test("hdr_timeout_replays_current_luminance_once",[]{
+        IndirectDeviceContext ctx;
+        IDARG_IN_MONITORCREATE request;
+        auto h=ctx.CreateAndArriveMonitorLocked(0,request,{1});
+        const auto generation=request.context.monitorGeneration;
+        ctx.nextWorker=make_unique<SwapChainProcessor>(false);
+        Require(ctx.Assign(h,generation)==STATUS_SUCCESS,"worker did not start");
+        unique_lock lock(ctx.m_monitorsMutex);
+        thread callback([&]{
+            ctx.UpdateMonitorHdrMetadata(h,generation);
+            ctx.UpdateMonitorHdrMetadata(h,generation);
+        });
+        callback.join();
+        s_MonitorHdrSettingsMap[h]={false,750.0f,0.01f,340.0f};
+        lock.unlock();
+        Require(Eventually([&]{
+            lock_guard guard(ctx.m_monitorsMutex);
+            auto& worker=ctx.m_ProcessingThreads.at(h);
+            return worker->hdrUpdates==1 && worker->published.isHdr && s_MonitorHdrSettingsMap.at(h).isHdr &&
+                   worker->published.maxNits==750.0f && worker->published.maxFALL==340.0f;
+        }),"lost HDR update or replayed stale settings");
+        s_MonitorHdrSettingsMap.erase(h);
+    });
+    test("deferred_hdr_persists_without_an_attached_worker",[]{
+        IndirectDeviceContext ctx;
+        IDARG_IN_MONITORCREATE request;
+        auto h=ctx.CreateAndArriveMonitorLocked(0,request,{1});
+        auto gen=request.context.monitorGeneration;
+        unique_lock lock(ctx.m_monitorsMutex);
+        s_MonitorHdrSettingsMap[h]={false,600.0f,0.01f,300.0f};
+        thread callback([&]{ctx.UpdateMonitorHdrMetadata(h,gen);});
+        callback.join();
+        lock.unlock();
+        Require(Eventually([&]{
+            lock_guard guard(s_HdrSettingsMutex);
+            return s_MonitorHdrSettingsMap.at(h).isHdr;
+        }),"next assignment would still publish SDR");
+        lock_guard guard(s_HdrSettingsMutex);
+        s_MonitorHdrSettingsMap.erase(h);
+    });
+    test("deferred_hdr_cannot_cross_handle_reuse",[]{
+        IndirectDeviceContext ctx;
+        IDARG_IN_MONITORCREATE request;
+        auto h=ctx.CreateAndArriveMonitorLocked(0,request,{1});
+        const auto old=request.context.monitorGeneration;
+        unique_lock lock(ctx.m_monitorsMutex);
+        thread callback([&]{ctx.UpdateMonitorHdrMetadata(h,old);});
+        callback.join();
+        Require(ctx.DestroyMonitor(0),"old monitor survived");
+        Require(ctx.CreateAndArriveMonitorLocked(0,request,{2})==h,"handle was not reused");
+        const auto current=request.context.monitorGeneration;
+        ctx.nextWorker=make_unique<SwapChainProcessor>(false);
+        Require(ctx.Assign(h,current)==STATUS_SUCCESS,"replacement failed");
+        s_MonitorHdrSettingsMap[h]={false,800.0f,0.02f,420.0f};
+        ctx.m_callbacks.Defer(h,old,vdd::MonitorCallbackQueue::Notification::Hdr);
+        vdd::MonitorCallbackQueue::Pending pending{};
+        Require(!ctx.m_callbacks.Take(pending),"stale notification queued for reused handle");
+        Require(ctx.m_ProcessingThreads.at(h)->hdrUpdates==0,"replacement received old HDR");
+        s_MonitorHdrSettingsMap.erase(h);
+    });
+    test("deferred_unassign_is_scoped_to_one_worker",[]{
+        IndirectDeviceContext ctx;
+        IDARG_IN_MONITORCREATE request;
+        auto h=ctx.CreateAndArriveMonitorLocked(0,request,{1});
+        const auto gen=request.context.monitorGeneration;
+        ctx.nextWorker=make_unique<SwapChainProcessor>(false);
+        Require(ctx.Assign(h,gen)==STATUS_SUCCESS,"first worker failed");
+        unique_lock lock(ctx.m_monitorsMutex);
+        thread callback([&]{ctx.UnassignSwapChain(h,gen);});
+        callback.join();
+        Require(ctx.RetireProcessor(ctx.DetachProcessorLocked(h),h,1000),"old worker not stopped");
+        ctx.nextWorker=make_unique<SwapChainProcessor>(false);
+        Require(ctx.Assign(h,gen)==STATUS_SUCCESS,"replacement failed");
+        vdd::MonitorCallbackQueue::Pending pending{};
+        Require(!ctx.m_callbacks.Take(pending) && ctx.m_callbacks.HasWorker(h),"old stop survived worker replacement");
     });
     test("batch_removal_does_not_block_other_monitor_callbacks",[]{
         IndirectDeviceContext ctx;
@@ -312,6 +447,7 @@ int main() {
     });
     test("hdr_callback_uses_luminance_published_before_creation_unlocks",[]{
         IndirectDeviceContext ctx;
+        ctx.AssignJoinTimeoutMs=5000;
         IDARG_IN_MONITORCREATE request;
         unique_lock creation(ctx.m_monitorsMutex);
         const auto handle=ctx.CreateAndArriveMonitorLocked(0,request,{1});
@@ -385,6 +521,7 @@ int main() {
     });
     test("ordinary_lock_contention_preserves_assignment",[]{
         IndirectDeviceContext ctx;
+        ctx.AssignJoinTimeoutMs=5000;
         int handle=0;
         ctx.m_Monitors[0]={&handle,1,true};
         Require(ctx.callbackBlocked.Get()!=nullptr,"event creation failed");

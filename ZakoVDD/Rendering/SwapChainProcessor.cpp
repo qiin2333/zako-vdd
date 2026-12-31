@@ -20,20 +20,19 @@ namespace Microsoft
 namespace IndirectDisp
 {
 
-SwapChainProcessor::SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, shared_ptr<Direct3DDevice> Device, HANDLE NewFrameEvent,
+SwapChainProcessor::SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, shared_ptr<Direct3DDevice> Device,
 	                                       unsigned int MonitorIndex, IDDCX_MONITOR Monitor, HANDLE hMouseEvent)
-	: m_hSwapChain(hSwapChain), m_Device(Device), m_hAvailableBufferEvent(NewFrameEvent), m_MonitorIndex(MonitorIndex)
+	: m_hSwapChain(hSwapChain), m_Device(Device), m_MonitorIndex(MonitorIndex)
 {
 	VDD_LOG_DEBUG_STREAM("Constructing SwapChainProcessor:"
 	                     << "\n  SwapChain Handle: " << static_cast<void*>(hSwapChain)
 	                     << "\n  Device Pointer: " << static_cast<void*>(Device.get())
-	                     << "\n  NewFrameEvent Handle: " << NewFrameEvent
 	                     << "\n  Monitor Index: " << MonitorIndex);
 
 	// Initialize the VDD->external consumer frame exporter (best effort).
 	try
 	{
-		m_Exporter = std::make_unique<SharedFrameExporter>(MonitorIndex, Device);
+		m_Exporter = std::make_shared<SharedFrameExporter>(MonitorIndex, Device);
 	}
 	catch (...)
 	{
@@ -49,11 +48,6 @@ SwapChainProcessor::SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, shared_ptr<Di
 		try
 		{
 			m_CursorExporter = std::make_unique<CursorExporter>(MonitorIndex, Monitor, hMouseEvent);
-			if (!m_CursorExporter->Start())
-			{
-				VDD_LOG_WARNING("[VddCursor] Start failed; cursor will not be exported for this monitor");
-				m_CursorExporter.reset();
-			}
 		}
 		catch (...)
 		{
@@ -67,72 +61,28 @@ SwapChainProcessor::SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, shared_ptr<Di
 	}
 }
 
-bool SwapChainProcessor::CreateStopEvent()
-{
-	m_hTerminateEvent.Attach(CreateEvent(nullptr, FALSE, FALSE, nullptr));
-	if (!m_hTerminateEvent.Get())
-	{
-		VDD_LOG_ERROR("Failed to create swap-chain stop event");
-		return false;
-	}
-
-	return true;
-}
-
 bool SwapChainProcessor::Start()
 {
-	if (!m_hTerminateEvent.Get() || m_hThread.Get())
-		return false;
-	m_hThread.Attach(CreateThread(nullptr, 0, RunThread, this, 0, nullptr));
-	if (!m_hThread.Get())
-	{
-		VDD_LOG_ERROR("Failed to create swap-chain worker");
-		return false;
-	}
-	return true;
+	// Pin the WDF object across an unassign that returns during D3D init.
+	// A failed launch leaves deletion to IddCx.
+	WdfObjectReferenceWithTag((WDFOBJECT)m_hSwapChain, this);
+	if (m_Session.Start(RunThread, this))
+		return true;
+	WdfObjectDereferenceWithTag((WDFOBJECT)m_hSwapChain, this);
+	VDD_LOG_ERROR("Failed to create swap-chain worker");
+	return false;
 }
 
 SwapChainProcessor::~SwapChainProcessor()
 {
-	VDD_LOG_DEBUG("Destructing SwapChainProcessor:");
-	// The worker owns a raw this pointer, so the destructor must not return
-	// until the thread has stopped touching object state.
+	// RunThread borrows this through the very last WDF dereference.
 	Stop(INFINITE);
 }
 
 bool SwapChainProcessor::Stop(DWORD timeoutMs)
 {
-	if (!m_hThread.Get())
-	{
-		VDD_LOG_ERROR("No valid thread handle to wait for.");
-		return true;
-	}
-
-	// Alert the swap-chain processing thread to terminate
-	if (!SetEvent(m_hTerminateEvent.Get()))
-	{
-		VDD_LOG_ERROR_STREAM("Failed to signal terminate event. GetLastError: " << GetLastError());
-	}
-
-	const DWORD waitResult = WaitForSingleObject(m_hThread.Get(), timeoutMs);
-	switch (waitResult)
-	{
-	case WAIT_OBJECT_0:
-		VDD_LOG_DEBUG("Thread terminated successfully.");
-		return true;
-	case WAIT_TIMEOUT:
-		if (timeoutMs == 0) // A retirement scan is a poll, not a missed deadline.
-			return false;
-		// The worker is still inside an IddCx call or WdfObjectDelete(swap chain).
-		// Those can only finish once the IddCx callback that holds the monitor
-		// lock has returned, so the caller must not keep waiting for them here.
-		VDD_LOG_WARNING_STREAM("Swap-chain worker did not stop within " << timeoutMs
-		                       << " ms; it will be reaped by a later lifecycle call");
-		return false;
-	default:
-		VDD_LOG_ERROR_STREAM("Unexpected result from WaitForSingleObject: " << waitResult << ". GetLastError: " << GetLastError());
-		return false;
-	}
+	m_Session.RequestStop();
+	return m_Session.Join(timeoutMs);
 }
 
 void SwapChainProcessor::PublishModeMetadata(const DISPLAYCONFIG_VIDEO_SIGNAL_INFO& mode,
@@ -167,105 +117,63 @@ void SwapChainProcessor::UpdateHdrLuminanceMetadata(float maxNits, float minNits
 	m_Exporter->UpdateHdrLuminanceMetadata(maxNits, minNits, maxFALL);
 }
 
-NTSTATUS SwapChainProcessor::OpenFrameChannel(const VDD_FRAME_CHANNEL_OPEN_REQUEST& request,
-                                              HANDLE targetProcess,
-                                              VDD_FRAME_CHANNEL_OPEN_RESPONSE& response)
+void SwapChainProcessor::ReleaseResources()
 {
-	if (!m_Exporter)
-	{
-		return STATUS_DEVICE_NOT_READY;
-	}
-
-	return m_Exporter->OpenFrameChannel(request, targetProcess, response);
+	// A detached worker may sit in the retirement list until the next
+	// lifecycle callback. Do not retain its textures or D3D device there.
+	m_CursorExporter.reset();
+	if (m_Exporter)
+		m_Exporter->Close();
+	m_Device.reset();
 }
 
-DWORD CALLBACK SwapChainProcessor::RunThread(LPVOID Argument)
+DWORD CALLBACK SwapChainProcessor::RunThread(LPVOID argument)
 {
-	VDD_LOG_DEBUG_STREAM("RunThread started. Argument: " << Argument);
+	auto& worker = *static_cast<SwapChainProcessor*>(argument);
+	auto& session = worker.m_Session;
+	HANDLE task = nullptr;
+	try
+	{
+		if (!session.Cancelled())
+		{
+			const HRESULT hr = worker.m_Device->Init();
+			if (FAILED(hr))
+			{
+				// Deletion requests a replacement. Bound the retry rate on a
+				// failing adapter without delaying an explicit cancellation.
+				VDD_LOG_ERROR("Swap-chain D3D initialization failed");
+				WaitForSingleObject(session.StopEvent(), 250);
+			}
+			else if (session.BeginProcessing())
+			{
+				DWORD index = 0;
+				task = AvSetMmThreadCharacteristicsW(L"Pro Audio", &index);
+				if (task)
+					AvSetMmThreadPriority(task, AVRT_PRIORITY_CRITICAL);
+				SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+				worker.RunCore();
+			}
+		}
+	}
+	catch (...)
+	{
+		VDD_LOG_ERROR("Exception in swap-chain worker");
+	}
 
-	reinterpret_cast<SwapChainProcessor*>(Argument)->Run();
+	// No more IddCx calls or publications. Cleanup can block until the
+	// unassign callback returns, so notify it before deleting the chain.
+	session.EndProcessing();
+	if (task)
+		AvRevertMmThreadCharacteristics(task);
+	worker.ReleaseResources();
+	WdfObjectDelete((WDFOBJECT)worker.m_hSwapChain);
+	WdfObjectDereferenceWithTag((WDFOBJECT)worker.m_hSwapChain, &worker);
 	return 0;
-}
-
-void SwapChainProcessor::Run()
-{
-	VDD_LOG_DEBUG("Run method started.");
-
-	// For improved performance, make use of the Multimedia Class Scheduler Service, which will intelligently
-	// prioritize this thread for improved throughput in high CPU-load scenarios.
-	// Use "Pro Audio" task for highest priority scheduling (lower latency than "Distribution" or "Playback").
-	DWORD AvTask = 0;
-	HANDLE AvTaskHandle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &AvTask);
-
-	if (AvTaskHandle)
-	{
-		// Additionally boost thread priority within the MMCSS task
-		if (!AvSetMmThreadPriority(AvTaskHandle, AVRT_PRIORITY_CRITICAL))
-		{
-			VDD_LOG_WARNING_STREAM("Failed to set MMCSS priority to CRITICAL. GetLastError: " << GetLastError());
-		}
-		VDD_LOG_DEBUG_STREAM("Multimedia thread characteristics set successfully (Pro Audio). AvTask: " << AvTask);
-	}
-	else
-	{
-		VDD_LOG_ERROR_STREAM("Failed to set multimedia thread characteristics. GetLastError: " << GetLastError());
-	}
-
-	// Also set regular thread priority as high as possible (in case MMCSS doesn't fully apply)
-	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-
-	RunCore();
-
-	VDD_LOG_DEBUG("Core processing function RunCore() completed.");
-
-	// Always delete the swap-chain object when swap-chain processing loop terminates in order to kick the system to
-	// provide a new swap-chain if necessary.
-	if (m_hSwapChain)
-	{
-		try
-		{
-			// Attempt graceful cleanup first
-			VDD_LOG_DEBUG("Attempting graceful swap-chain cleanup");
-
-			// Give the system time to complete any pending operations
-			Sleep(10);
-
-			WdfObjectDelete((WDFOBJECT)m_hSwapChain);
-			VDD_LOG_DEBUG("Swap-chain object deleted successfully.");
-			m_hSwapChain = nullptr;
-		}
-		catch (const std::exception& e)
-		{
-			VDD_LOG_ERROR_STREAM("Exception while deleting swap-chain: " << e.what());
-			m_hSwapChain = nullptr; // Mark as null to prevent further access
-		}
-		catch (...)
-		{
-			VDD_LOG_ERROR("Unknown exception while deleting swap-chain");
-			m_hSwapChain = nullptr; // Mark as null to prevent further access
-		}
-	}
-	else
-	{
-		VDD_LOG_DEBUG("No valid swap-chain object to delete.");
-	}
-	/*
-	AvRevertMmThreadCharacteristics(AvTaskHandle);
-	*/
-	// error handling when reversing multimedia thread characteristics
-	if (AvRevertMmThreadCharacteristics(AvTaskHandle))
-	{
-		VDD_LOG_DEBUG("Multimedia thread characteristics reverted successfully.");
-	}
-	else
-	{
-		VDD_LOG_ERROR_STREAM("Failed to revert multimedia thread characteristics. GetLastError: " << GetLastError());
-	}
 }
 
 void SwapChainProcessor::PollCursor()
 {
-	if (!m_CursorExporter)
+	if (!m_CursorExporter || m_Session.Cancelled())
 	{
 		return;
 	}
@@ -334,6 +242,8 @@ void SwapChainProcessor::RunCore()
 	IDARG_IN_SWAPCHAINSETDEVICE SetDevice = {};
 	SetDevice.pDevice = DxgiDevice.Get();
 
+	if (m_Session.Cancelled())
+		return;
 	hr = IddCxSwapChainSetDevice(m_hSwapChain, &SetDevice);
 	if (FAILED(hr))
 	{
@@ -345,6 +255,9 @@ void SwapChainProcessor::RunCore()
 		}
 		return;
 	}
+
+	if (m_Session.Cancelled())
+		return;
 
 	// Raise GPU priority to realtime for this device to avoid starvation under heavy GPU load (IddCx 1.9+)
 	if (IDD_IS_FUNCTION_AVAILABLE(IddCxSetRealtimeGPUPriority))
@@ -360,6 +273,19 @@ void SwapChainProcessor::RunCore()
 		{
 			VDD_LOG_DEBUG("GPU priority raised to realtime for swap chain processing");
 		}
+	}
+
+	if (m_Session.Cancelled())
+		return;
+	try
+	{
+		if (m_CursorExporter && !m_CursorExporter->Start())
+			m_CursorExporter.reset();
+	}
+	catch (...)
+	{
+		VDD_LOG_WARNING("[VddCursor] Cursor channel unavailable; continuing video");
+		m_CursorExporter.reset();
 	}
 
 	// Publish an initial hardware-cursor snapshot. The hNewCursorDataAvailable
@@ -383,7 +309,7 @@ void SwapChainProcessor::RunCore()
 		// E_PENDING wait below is the only other place the event is checked, so a
 		// worker that never runs out of frames would otherwise keep going after
 		// an unassign until IddCx's callback watchdog fires.
-		if (WaitForSingleObject(m_hTerminateEvent.Get(), 0) == WAIT_OBJECT_0)
+		if (m_Session.Cancelled())
 		{
 			break;
 		}
@@ -429,8 +355,8 @@ void SwapChainProcessor::RunCore()
 			// swap-chain work, and no cursor query may outlive the swap chain.
 			HANDLE waitHandles[3];
 			DWORD waitHandleCount = 0;
-			waitHandles[waitHandleCount++] = m_hAvailableBufferEvent;
-			waitHandles[waitHandleCount++] = m_hTerminateEvent.Get();
+			waitHandles[waitHandleCount++] = m_Session.FrameEvent();
+			waitHandles[waitHandleCount++] = m_Session.StopEvent();
 
 			HANDLE hCursorEvent = m_CursorExporter ? m_CursorExporter->GetCursorDataAvailableEvent() : nullptr;
 			const bool hasCursorWait = hCursorEvent != nullptr;
@@ -483,7 +409,7 @@ void SwapChainProcessor::RunCore()
 
 			// VDD->Sunshine direct-capture export. Best-effort, never throws,
 			// failure here MUST NOT stall the IddCx swap-chain loop.
-			if (m_Exporter)
+			if (m_Exporter && !m_Session.Cancelled())
 			{
 				m_Exporter->PushFrame(AcquiredBuffer.Get(),
 				                      surfaceColorSpace,

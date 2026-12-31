@@ -25,6 +25,8 @@ void CreateTargetMode2(IDDCX_TARGET_MODE2 &Mode, UINT Width, UINT Height, UINT V
 bool IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClientGuid, float maxNits, float minNits, float maxFALL, float widthCm, float heightCm)
 {
 	std::lock_guard<std::recursive_mutex> lifecycle(m_lifecycleMutex);
+	if (m_IdleRestart.Reserved())
+		return false;
 	if (VddEdid::UseDefaultLuminanceIfInvalid(maxNits, minNits, maxFALL))
 	{
 		VDD_LOG_WARNING("Invalid monitor luminance parameters; using defaults (max=1000, min=0.0001, MaxFALL=1000 nits)");

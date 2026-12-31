@@ -5,26 +5,22 @@
 #include "SharedFrameExporter.h"
 
 #include <memory>
+#include <SwapChainSession.h>
 
 namespace Microsoft
 {
-	namespace WRL
-	{
-		namespace Wrappers
-		{
-			typedef HandleT<HandleTraits::HANDLENullTraits> Thread;
-		}
-	}
-
 	namespace IndirectDisp
 	{
 		class SwapChainProcessor
 		{
 		public:
-			SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, std::shared_ptr<Direct3DDevice> Device, HANDLE NewFrameEvent,
+			SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, std::shared_ptr<Direct3DDevice> Device,
 			                    unsigned int MonitorIndex, IDDCX_MONITOR Monitor, HANDLE hMouseEvent);
 			~SwapChainProcessor();
-			bool CreateStopEvent();
+			bool Prepare(HANDLE frame) { return m_Session.Prepare(frame); }
+			HANDLE StopEvent() const { return m_Session.StopEvent(); }
+			void RequestStop() { m_Session.RequestStop(); }
+			void StopForUnassign(DWORD budget) { m_Session.StopForUnassign(budget); }
 			bool Start();
 
 			// Signals the worker and waits up to timeoutMs for it to exit. Returns
@@ -39,26 +35,25 @@ namespace Microsoft
 			                         bool expectedIsHdr);
 			void ClearExpectedMode();
 			void UpdateHdrLuminanceMetadata(float maxNits, float minNits, float maxFALL);
-			NTSTATUS OpenFrameChannel(const VDD_FRAME_CHANNEL_OPEN_REQUEST& request,
-			                          HANDLE targetProcess,
-			                          VDD_FRAME_CHANNEL_OPEN_RESPONSE& response);
+			std::shared_ptr<SharedFrameExporter> ActiveExporter() const
+			{
+				return m_Session.Processing() ? m_Exporter : nullptr;
+			}
+			unsigned int MonitorIndex() const { return m_MonitorIndex; }
 
 		private:
 			static DWORD CALLBACK RunThread(LPVOID Argument);
 
-			void Run();
+			void ReleaseResources();
 			void RunCore();
 			void ServiceCursor();
 			void PollCursor();
 
-		public:
 			IDDCX_SWAPCHAIN m_hSwapChain;
 			std::shared_ptr<Direct3DDevice> m_Device;
-			HANDLE m_hAvailableBufferEvent;
-			Microsoft::WRL::Wrappers::Thread m_hThread;
-			Microsoft::WRL::Wrappers::Event m_hTerminateEvent;
+			vdd::SwapChainSession m_Session;
 			unsigned int m_MonitorIndex;
-			std::unique_ptr<SharedFrameExporter> m_Exporter;
+			std::shared_ptr<SharedFrameExporter> m_Exporter;
 			std::unique_ptr<CursorExporter> m_CursorExporter;
 			HRESULT m_LastCursorQueryStatus = S_OK;
 			ULONGLONG m_LastCursorPollTick = 0;

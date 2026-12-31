@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <MonitorCallbackQueue.h>
+#include <IdleRestart.h>
 #include <condition_variable>
 #include <cstddef>
 #include <map>
@@ -45,6 +46,27 @@ namespace Microsoft
 			                          HANDLE targetProcess,
 			                          VDD_FRAME_CHANNEL_OPEN_RESPONSE& response);
 
+			bool IdleRestartReserved() const { return m_IdleRestart.Reserved(); }
+			bool RequestIdleRestart(DWORD pid, VDD_IDLE_RESTART* result)
+			{
+				// IddCx owns the IOCTL callback. Never wait on a monitor operation
+				// that may need the same callback stack to make progress.
+				std::unique_lock<std::recursive_mutex> lifecycle(m_lifecycleMutex, std::try_to_lock);
+				if (!lifecycle)
+					return false;
+				if (!result)
+					return m_IdleRestart.Cancel(pid);
+				std::unique_lock<std::recursive_timed_mutex> monitors(m_monitorsMutex, std::try_to_lock);
+				if (!monitors || !m_Monitors.empty() || !m_ProcessingThreads.empty())
+					return false;
+				std::unique_lock<std::mutex> retiring(m_RetirementMutex, std::try_to_lock);
+				if (!retiring || !m_RetiringProcessors.empty())
+					return false;
+				DWORD handles = 0;
+				return GetProcessHandleCount(GetCurrentProcess(), &handles) &&
+				       m_IdleRestart.Reserve(pid, handles, GetTickCount64(), *result);
+			}
+
 			bool HasActiveSwapChain() const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return !m_ProcessingThreads.empty(); }
 			bool HasActiveMonitor() const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return !m_Monitors.empty(); }
 			bool HasMonitor(unsigned int index) const { std::lock_guard<std::recursive_timed_mutex> lock(m_monitorsMutex); return m_Monitors.count(index) > 0; }
@@ -59,8 +81,8 @@ namespace Microsoft
 		// and EvtIddCxMonitorUnassignSwapChain and holds the monitor lock while
 		// they run (upstream Virtual-Display-Driver #531, from dump analysis). A
 		// worker blocked in WdfObjectDelete(swap chain) needs that lock to finish,
-		// so these callbacks must never wait for a worker without a bound. Assign
-		// also creates the D3D11 device, so its budget is tighter than Unassign's.
+		// so these callbacks must never wait for a worker without a bound. D3D
+		// initialization runs on the worker and is cancellable before binding.
 		static constexpr DWORD UnassignJoinTimeoutMs = 1000;
 		static constexpr DWORD AssignJoinTimeoutMs = 500;
 		// The control thread releases the callback lock before draining workers.
@@ -119,6 +141,7 @@ namespace Microsoft
 				bool arrived;
 				std::vector<BYTE> edid;
 				bool retryDeparture = false;
+				UINT64 assignment = 0;
 			};
 			bool PrepareMonitorLocked(unsigned int index, const MonitorCreationParams &requested, bool &reuse);
 			using MonitorMap = std::map<unsigned int, MonitorRegistration>;
@@ -129,9 +152,10 @@ namespace Microsoft
 			void CleanupDepartedMonitorLocked(unsigned int index, IDDCX_MONITOR hMonitor);
 			bool StartSwapChainLocked(unsigned int monitorIndex, UINT64 generation, IDDCX_MONITOR Monitor, IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
 
-			bool StartProcessorLocked(IDDCX_MONITOR monitor, UINT64 generation, std::unique_ptr<SwapChainProcessor> processor);
+			bool StartProcessorLocked(IDDCX_MONITOR monitor, UINT64 generation, HANDLE frame, std::unique_ptr<SwapChainProcessor> processor);
 			// Only control paths take this mutex. Lock order: lifecycle, monitors, retirement.
 			std::recursive_mutex m_lifecycleMutex;
+			vdd::IdleRestart m_IdleRestart;
 			std::mutex m_reapMutex;
 			mutable std::recursive_timed_mutex m_monitorsMutex;
 			UINT64 m_NextMonitorGeneration = 0;

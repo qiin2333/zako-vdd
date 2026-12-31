@@ -2,6 +2,7 @@
 
 #include "Direct3DDevice.h"
 
+#include <SharedMetadataChannel.h>
 #include <array>
 #include <memory>
 #include <mutex>
@@ -17,9 +18,11 @@ class SharedFrameExporter
 public:
 	static constexpr UINT SharedFrameSlotCount = 3;
 	static VDD_FRAME_CHANNEL_CAPS FrameChannelCaps();
+	static void CloseFrameChannelResponseHandles(HANDLE targetProcess, VDD_FRAME_CHANNEL_OPEN_RESPONSE& response);
 
 	SharedFrameExporter(unsigned int monitorIndex, std::shared_ptr<Direct3DDevice> device);
 	~SharedFrameExporter();
+	void Close();
 
 	void PushFrame(IDXGIResource* acquired,
 	               DXGI_COLOR_SPACE_TYPE surfaceColorSpace,
@@ -60,12 +63,10 @@ private:
 	std::shared_ptr<Direct3DDevice> m_Device;
 	std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>, SharedFrameSlotCount> m_SharedTex;
 	std::array<Microsoft::WRL::ComPtr<IDXGIKeyedMutex>, SharedFrameSlotCount> m_KeyedMutex;
-	std::array<HANDLE, SharedFrameSlotCount> m_NamedNtHandle = {};
-	std::array<HANDLE, SharedFrameSlotCount> m_SealedNtHandle = {};
+	const bool m_LegacyNamed;
+	std::array<HANDLE, SharedFrameSlotCount> m_TextureHandles = {};
 	std::mutex m_ExportMutex;
-	HANDLE m_FrameReadyEvent = nullptr;
-	HANDLE m_MetaMapping = nullptr;
-	struct SharedFrameMetadata* m_MetaView = nullptr;
+	vdd::SharedMetadataChannel<struct SharedFrameMetadata> m_Channel;
 	UINT m_NextPublishSlot = 0;
 
 	UINT m_CachedWidth = 0;

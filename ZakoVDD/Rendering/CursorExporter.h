@@ -4,6 +4,7 @@
 #include "vdd_cursor_shared.h"
 
 #include <vector>
+#include <SharedMetadataChannel.h>
 
 namespace Microsoft
 {
@@ -26,14 +27,12 @@ class CursorExporter
 {
 public:
 	CursorExporter(unsigned int monitorIndex, IDDCX_MONITOR monitor, HANDLE hNewCursorDataAvailable);
-	~CursorExporter();
 	CursorExporter(const CursorExporter&) = delete;
 	CursorExporter& operator=(const CursorExporter&) = delete;
 	CursorExporter(CursorExporter&&) = delete;
 	CursorExporter& operator=(CursorExporter&&) = delete;
 
-	// Prepares the shared-memory objects. Must be called while the swap chain
-	// is still being assigned (i.e. from AssignSwapChain), never later.
+	// Prepare the shared objects on the worker before its first cursor query.
 	bool Start();
 
 	// Queries the hardware cursor once and publishes any change through the
@@ -49,7 +48,6 @@ public:
 
 private:
 	bool EnsureSharedObjects();
-	void Teardown();
 
 	struct CachedShape
 	{
@@ -67,9 +65,7 @@ private:
 	unsigned int m_MonitorIndex = 0;
 	IDDCX_MONITOR m_Monitor = nullptr;
 	HANDLE m_hCursorDataAvailable = nullptr; // Owned by IndirectDeviceContext.
-	HANDLE m_MetaMapping = nullptr;
-	VDD_CURSOR_SHARED_METADATA* m_MetaView = nullptr;
-	HANDLE m_hCursorReadyEvent = nullptr;
+	vdd::SharedMetadataChannel<VDD_CURSOR_SHARED_METADATA> m_Channel;
 
 	std::vector<BYTE> m_ShapeBuffer;
 	UINT32 m_LastShapeId = 0;

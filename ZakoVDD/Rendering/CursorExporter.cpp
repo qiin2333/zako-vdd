@@ -4,7 +4,6 @@
 
 #include <cstring>
 #include <limits>
-#include <sddl.h>
 #include <sstream>
 #include <string>
 
@@ -177,11 +176,6 @@ CursorExporter::CursorExporter(unsigned int monitorIndex, IDDCX_MONITOR monitor,
 {
 }
 
-CursorExporter::~CursorExporter()
-{
-	Teardown();
-}
-
 bool CursorExporter::Start()
 {
 	if (!m_Monitor || !m_hCursorDataAvailable)
@@ -206,7 +200,7 @@ bool CursorExporter::Start()
 
 HRESULT CursorExporter::Poll()
 {
-	if (!m_MetaView || !m_Monitor)
+	if (!m_Channel.View() || !m_Monitor)
 	{
 		return E_FAIL;
 	}
@@ -299,7 +293,7 @@ HRESULT CursorExporter::Poll()
 	LARGE_INTEGER qpc = {};
 	QueryPerformanceCounter(&qpc);
 
-	VDD_CURSOR_SHARED_METADATA* dst = m_MetaView;
+	VDD_CURSOR_SHARED_METADATA* dst = m_Channel.View();
 	volatile LONG* sequence = reinterpret_cast<volatile LONG*>(&dst->PublicationSequence);
 	// There is one producer per monitor. Setting the low bit also recovers an
 	// interrupted publication that left an existing mapping at an odd value.
@@ -351,9 +345,9 @@ HRESULT CursorExporter::Poll()
 	MemoryBarrier();
 	InterlockedExchange(sequence, stableSequence); // Even: the snapshot is stable.
 
-	if (m_hCursorReadyEvent)
+	if (m_Channel.Ready())
 	{
-		if (!SetEvent(m_hCursorReadyEvent))
+		if (!m_Channel.Notify())
 		{
 			const DWORD error = GetLastError();
 			VDD_LOG_ERROR_STREAM("[VddCursor] Failed to signal cursor-ready event: " << error);
@@ -366,93 +360,26 @@ HRESULT CursorExporter::Poll()
 
 bool CursorExporter::EnsureSharedObjects()
 {
-	SECURITY_ATTRIBUTES mappingSa = {};
-	PSECURITY_DESCRIPTOR mappingSd = nullptr;
-	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-	        L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00000004;;;IU)",
-	        SDDL_REVISION_1,
-	        &mappingSd,
-	        nullptr))
+	constexpr DWORD mapSize = sizeof(VDD_CURSOR_SHARED_METADATA) + VDD_CURSOR_MAX_BYTES;
+	const auto result = m_Channel.Open(CursorMapName(m_MonitorIndex), CursorReadyEventName(m_MonitorIndex),
+	                                   L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00000004;;;IU)",
+	                                   L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;IU)", mapSize);
+	if (result.failure)
 	{
-		VDD_LOG_ERROR_STREAM("[VddCursor] Failed to build mapping SDDL: " << GetLastError());
+		VDD_LOG_ERROR_STREAM("[VddCursor] " << result.failure << " failed: " << result.error);
 		return false;
 	}
-
-	mappingSa.nLength = sizeof(mappingSa);
-	mappingSa.lpSecurityDescriptor = mappingSd;
-	mappingSa.bInheritHandle = FALSE;
-
-	const SIZE_T mapSize = sizeof(VDD_CURSOR_SHARED_METADATA) + VDD_CURSOR_MAX_BYTES;
-	m_MetaMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, &mappingSa, PAGE_READWRITE, 0,
-	                                   static_cast<DWORD>(mapSize), CursorMapName(m_MonitorIndex));
-	const DWORD mappingError = GetLastError();
-	LocalFree(mappingSd);
-	if (!m_MetaMapping)
+	// A reader may still hold the previous mapping and its publication sequence.
+	if (!result.existing)
+		m_Channel.View()->Version = VDD_CURSOR_VERSION;
+	else if (m_Channel.View()->Version != VDD_CURSOR_VERSION)
 	{
-		VDD_LOG_ERROR_STREAM("[VddCursor] CreateFileMappingW failed: " << mappingError);
-		return false;
-	}
-	const bool mappingAlreadyExists = mappingError == ERROR_ALREADY_EXISTS;
-
-	m_MetaView = static_cast<VDD_CURSOR_SHARED_METADATA*>(MapViewOfFile(m_MetaMapping, FILE_MAP_WRITE, 0, 0, mapSize));
-	if (!m_MetaView)
-	{
-		VDD_LOG_ERROR_STREAM("[VddCursor] MapViewOfFile failed: " << GetLastError());
-		return false;
-	}
-	if (!mappingAlreadyExists)
-	{
-		ZeroMemory(m_MetaView, mapSize);
-		m_MetaView->Version = VDD_CURSOR_VERSION;
-	}
-
-	SECURITY_ATTRIBUTES eventSa = {};
-	PSECURITY_DESCRIPTOR eventSd = nullptr;
-	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-	        L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;IU)",
-	        SDDL_REVISION_1,
-	        &eventSd,
-	        nullptr))
-	{
-		VDD_LOG_ERROR_STREAM("[VddCursor] Failed to build event SDDL: " << GetLastError());
-		return false;
-	}
-
-	eventSa.nLength = sizeof(eventSa);
-	eventSa.lpSecurityDescriptor = eventSd;
-	eventSa.bInheritHandle = FALSE;
-
-	m_hCursorReadyEvent = CreateEventW(&eventSa, FALSE, FALSE, CursorReadyEventName(m_MonitorIndex));
-	const DWORD eventError = GetLastError();
-	LocalFree(eventSd);
-	if (!m_hCursorReadyEvent)
-	{
-		VDD_LOG_ERROR_STREAM("[VddCursor] CreateEventW (cursor ready) failed: " << eventError);
+		VDD_LOG_ERROR("[VddCursor] Incompatible shared cursor version");
 		return false;
 	}
 
 	VDD_LOG_INFO_STREAM("[VddCursor] Shared objects ready monitor=" << m_MonitorIndex << " bytes=" << mapSize);
 	return true;
-}
-
-void CursorExporter::Teardown()
-{
-	if (m_MetaView)
-	{
-		UnmapViewOfFile(m_MetaView);
-		m_MetaView = nullptr;
-	}
-	if (m_MetaMapping)
-	{
-		CloseHandle(m_MetaMapping);
-		m_MetaMapping = nullptr;
-	}
-	if (m_hCursorReadyEvent)
-	{
-		CloseHandle(m_hCursorReadyEvent);
-		m_hCursorReadyEvent = nullptr;
-	}
-	// m_hCursorDataAvailable belongs to IndirectDeviceContext.
 }
 
 }
